@@ -64,7 +64,7 @@ fun PairingScreen(viewModel: PairingViewModel = viewModel(factory = PairingViewM
                         onClick = { viewModel.pairedDevicesRepository.connectGATT(it) },
                     ) { Text("Read enc. char.") }
                 } else {
-                    val found = it in viewModel.pairedDevicesRepository.bondedDevices
+                    val found = it in viewModel.pairedDevicesRepository.getBondedDevices()
 
                     Button(
                         onClick = {

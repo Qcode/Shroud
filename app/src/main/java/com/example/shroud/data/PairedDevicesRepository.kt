@@ -75,7 +75,6 @@ class PairedDevicesRepository(
     private val advertising = MutableStateFlow(false)
     private val gattServerOpen = MutableStateFlow(false)
 
-    val bondedDevices = bluetoothManager.adapter.bondedDevices
     private val foundDevices = MutableStateFlow<List<BluetoothDevice>>(listOf())
 
     private val advertiseCallback = object : AdvertiseCallback() {
@@ -206,4 +205,6 @@ class PairedDevicesRepository(
     fun isScanning(): Flow<Boolean> = scanning
     fun isAdvertising(): Flow<Boolean> = advertising
     fun isGATTServerOpen(): Flow<Boolean> = gattServerOpen
+
+    fun getBondedDevices() = bluetoothManager.adapter.bondedDevices
 }
