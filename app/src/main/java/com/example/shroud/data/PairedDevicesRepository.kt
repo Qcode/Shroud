@@ -11,6 +11,7 @@ import android.bluetooth.BluetoothGattServerCallback
 import android.bluetooth.BluetoothGattService
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
+import android.bluetooth.BluetoothSocket
 import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
@@ -23,43 +24,43 @@ import android.os.ParcelUuid
 import android.util.Log
 import androidx.annotation.RequiresPermission
 import androidx.datastore.core.DataStore
-import androidx.datastore.preferences.core.Preferences
-import androidx.datastore.preferences.core.edit
-import androidx.datastore.preferences.core.stringPreferencesKey
 import com.example.shroud.utils.addUnique
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import java.util.UUID
 
+@Serializable
 data class Device(
     val address: String,
     val uuid: String
 )
 
+@Serializable
+data class PairedDevicesData(
+    val devices: List<Device>,
+    val myUUID: String
+)
+
 @SuppressLint("MissingPermission")
 class PairedDevicesRepository(
     private val bluetoothManager: BluetoothManager,
-    private val dataStore: DataStore<Preferences>,
+    private val dataStore: DataStore<PairedDevicesData>,
     private val context: Context
 ) {
     companion object {
         private const val SERVICE_UUID = "c960b66b-e5ea-4a3a-8673-add5c397595b"
         private const val CHARACTERISTIC_UUID = "d722a41e-d212-49ca-abbb-af5f9b24631a"
-        private val MY_UUID_KEY = stringPreferencesKey("random_uuid")
-    }
 
-    init {
-        CoroutineScope(Dispatchers.IO).launch {
-            dataStore.edit { preferences ->
-                if (preferences[MY_UUID_KEY] == null) preferences[MY_UUID_KEY] =
-                    UUID.randomUUID().toString()
-            }
-        }
+        private const val INFO_EXCHANGE_UUID = "ef9df5e8-9ea5-4816-93dc-6a5ee2e5d0ea"
     }
 
     private val gattCharacteristic = BluetoothGattCharacteristic(
@@ -80,6 +81,8 @@ class PairedDevicesRepository(
     private val advertiseCallback = object : AdvertiseCallback() {
     }
 
+    private var initiatedBond = false
+
     private val gattServerCallback = object : BluetoothGattServerCallback() {
         override fun onCharacteristicReadRequest(
             device: BluetoothDevice?,
@@ -88,7 +91,6 @@ class PairedDevicesRepository(
             characteristic: BluetoothGattCharacteristic?
         ) {
             super.onCharacteristicReadRequest(device, requestId, offset, characteristic)
-            Log.d("PairedDevice", "Read Characteristic")
             gattServer!!.sendResponse(device, requestId, 0, offset, byteArrayOf(0))
         }
     }
@@ -96,8 +98,6 @@ class PairedDevicesRepository(
     private val bluetoothGattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt?, status: Int, newState: Int) {
             super.onConnectionStateChange(gatt, status, newState)
-            Log.d("PairedDevice", "Status $status")
-            Log.d("PairedDevice", "New State $newState")
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 gatt!!.discoverServices()
             }
@@ -105,9 +105,7 @@ class PairedDevicesRepository(
 
         override fun onServicesDiscovered(gatt: BluetoothGatt?, status: Int) {
             super.onServicesDiscovered(gatt, status)
-            Log.d("PairedDevice", "Services Discovered")
             if (status == BluetoothGatt.GATT_SUCCESS) {
-                Log.d("PairedDevice", "Reading Characteristic")
                 val service = gatt!!.getService(UUID.fromString(SERVICE_UUID))
                 val characteristic = service.getCharacteristic(UUID.fromString(CHARACTERISTIC_UUID))
                 gatt.readCharacteristic(characteristic)
@@ -118,8 +116,6 @@ class PairedDevicesRepository(
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult?) {
             super.onScanResult(callbackType, result)
-            Log.d("PairedDevice", result.toString())
-            Log.d("PairedDevice", result?.scanRecord?.deviceName ?: "No name")
             if (result != null) {
                 foundDevices.update {
                     it.addUnique(
@@ -143,7 +139,6 @@ class PairedDevicesRepository(
             bluetoothLeScanner.startScan(filters, settings, scanCallback)
             delay(10000)
             bluetoothLeScanner.stopScan(scanCallback)
-            Log.d("PairedDevice", "stopped scanning")
             scanning.value = false
         }
     }
@@ -154,7 +149,8 @@ class PairedDevicesRepository(
         val advertiser = bluetoothManager.adapter.bluetoothLeAdvertiser
         if (advertising.value) {
             val setParams = AdvertiseSettings.Builder().build()
-            val data = AdvertiseData.Builder().setIncludeDeviceName(true).build()
+            val data =
+                AdvertiseData.Builder().setIncludeDeviceName(true).build()
 
             advertiser.startAdvertising(
                 setParams,
@@ -206,5 +202,77 @@ class PairedDevicesRepository(
     fun isAdvertising(): Flow<Boolean> = advertising
     fun isGATTServerOpen(): Flow<Boolean> = gattServerOpen
 
-    fun getBondedDevices() = bluetoothManager.adapter.bondedDevices
+    fun onBonded(device: BluetoothDevice) {
+        if (initiatedBond) {
+            CoroutineScope(Dispatchers.IO).launch {
+                val socket =
+                    device.createRfcommSocketToServiceRecord(UUID.fromString(INFO_EXCHANGE_UUID))
+                try {
+                    socket.connect()
+                    transferData(socket, device.address)
+                } finally {
+                    socket.close()
+                }
+            }
+        } else {
+            CoroutineScope(Dispatchers.IO).launch {
+                val server = bluetoothManager.adapter.listenUsingRfcommWithServiceRecord(
+                    "Shroud",
+                    UUID.fromString(INFO_EXCHANGE_UUID)
+                )
+                val socket = server.accept()
+                try {
+                    transferData(socket, device.address)
+                } finally {
+                    socket.close()
+                    server.close()
+                }
+            }
+        }
+        initiatedBond = false
+    }
+
+
+    fun getBondedDevices(): Flow<List<Device>> {
+
+        return dataStore.data.map { data ->
+            data.devices.filter { device -> device.address in bluetoothManager.adapter.bondedDevices.map { device -> device.address } }
+        }
+    }
+
+    suspend fun getMyUUID(): String {
+        return dataStore.data.map { it.myUUID }.first()
+    }
+
+    fun bondDevice(device: BluetoothDevice) {
+        initiatedBond = true
+        device.createBond()
+    }
+
+
+    private suspend fun transferData(
+        btSocket: BluetoothSocket,
+        remoteAddress: String
+    ) = withContext(Dispatchers.IO) {
+
+        val myUuid = dataStore.data.first().myUUID.toByteArray(Charsets.US_ASCII)
+        btSocket.outputStream.write(myUuid)
+
+        val readBuffer = ByteArray(myUuid.size)
+        btSocket.inputStream.read(readBuffer)
+
+        val theirUuid = readBuffer.toString(Charsets.US_ASCII)
+
+        dataStore.updateData { data ->
+            val newList = data.devices.toMutableList()
+            val idx = newList.indexOfFirst { it.address == remoteAddress }
+
+            val newDevice = Device(remoteAddress, theirUuid)
+            if (idx == -1) newList.add(newDevice) else newList[idx] = newDevice
+
+            PairedDevicesData(newList, data.myUUID)
+        }
+
+        Log.d("transferData", "Got remote UUID: $theirUuid")
+    }
 }

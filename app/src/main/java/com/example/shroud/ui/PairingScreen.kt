@@ -31,6 +31,9 @@ fun PairingScreen(viewModel: PairingViewModel = viewModel(factory = PairingViewM
     val gattServerOpen by viewModel.pairedDevicesRepository.isGATTServerOpen()
         .collectAsStateWithLifecycle(false)
 
+    val bondedDevices by viewModel.pairedDevicesRepository.getBondedDevices()
+        .collectAsStateWithLifecycle(listOf())
+
     var scanForGATT by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
@@ -64,11 +67,11 @@ fun PairingScreen(viewModel: PairingViewModel = viewModel(factory = PairingViewM
                         onClick = { viewModel.pairedDevicesRepository.connectGATT(it) },
                     ) { Text("Read enc. char.") }
                 } else {
-                    val found = it in viewModel.pairedDevicesRepository.getBondedDevices()
+                    val found = bondedDevices.any { device -> it.address == device.address }
 
                     Button(
                         onClick = {
-                            it.createBond()
+                            viewModel.bondDevice(it)
                         },
                         enabled = !found
                     ) { Text(if (!found) "Pair" else "Paired") }

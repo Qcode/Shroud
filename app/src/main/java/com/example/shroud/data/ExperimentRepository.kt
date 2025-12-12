@@ -55,43 +55,52 @@ class ExperimentRepository(
         }
     }
 
-    private val scanCallback = object : ScanCallback() {
-        override fun onScanFailed(errorCode: Int) {
-            super.onScanFailed(errorCode)
-            writeLog("Failed to scan, error: $errorCode")
-            // See reason here https://developer.android.com/reference/android/bluetooth/le/ScanCallback
-        }
+    suspend fun toggleExperiment(payloadSize: Int, myUUID: String, pairedDevices: List<Device>) {
+        this.payloadSize = payloadSize
 
-        override fun onScanResult(callbackType: Int, result: ScanResult?) {
-            super.onScanResult(callbackType, result)
-            if (result != null && result.device.bondState == BluetoothDevice.BOND_BONDED) {
-                if (!detectedInExperiment.contains(result.device.address)) {
-                    writeLog("Detected Bonded Device, ${result.device.name}")
-                    writeLog(result.device.address)
-                    detectedInExperiment.add(result.device.address)
-                    val btSocket =
-                        result.device.createRfcommSocketToServiceRecord(UUID.fromString(RFCOMM_ID))
-                    CoroutineScope(Dispatchers.IO).launch {
-                        try {
-                            btSocket.connect()
-                            writeLog("Connected as client")
-                            transferData(btSocket)
-                            writeLog("Closing Client")
-                            btSocket.close()
-                        } catch (exception: IOException) {
-                            writeLog("Failed to connect to other device")
-                            writeLog(exception.toString())
+        logs.update { listOf() }
+
+        val scanCallback = object : ScanCallback() {
+            override fun onScanFailed(errorCode: Int) {
+                super.onScanFailed(errorCode)
+                writeLog("Failed to scan, error: $errorCode")
+                // See reason here https://developer.android.com/reference/android/bluetooth/le/ScanCallback
+            }
+
+            override fun onScanResult(callbackType: Int, result: ScanResult?) {
+                super.onScanResult(callbackType, result)
+                if (result != null && result.device.bondState == BluetoothDevice.BOND_BONDED) {
+                    val deviceInfo: Device? =
+                        pairedDevices.firstOrNull { it.address == result.device.address }
+                    if (!detectedInExperiment.contains(result.device.address) && deviceInfo != null) {
+                        writeLog("Detected Bonded Device, ${result.device.name}")
+                        writeLog(result.device.address)
+                        detectedInExperiment.add(result.device.address)
+                        if (myUUID < deviceInfo.uuid) {
+                            return
+                        }
+                        val btSocket =
+                            result.device.createRfcommSocketToServiceRecord(
+                                UUID.fromString(
+                                    RFCOMM_ID
+                                )
+                            )
+                        CoroutineScope(Dispatchers.IO).launch {
+                            try {
+                                btSocket.connect()
+                                writeLog("Connected as client")
+                                transferData(btSocket)
+                                writeLog("Closing Client")
+                                btSocket.close()
+                            } catch (exception: IOException) {
+                                writeLog("Failed to connect to other device")
+                                writeLog(exception.toString())
+                            }
                         }
                     }
                 }
             }
         }
-    }
-
-    suspend fun toggleExperiment(payloadSize: Int) {
-        this.payloadSize = payloadSize
-
-        logs.update { listOf() }
 
         experimentRunning.value = !experimentRunning.value
         if (experimentRunning.value) {
