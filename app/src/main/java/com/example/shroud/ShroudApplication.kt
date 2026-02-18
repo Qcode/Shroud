@@ -1,6 +1,8 @@
 package com.example.shroud
 
 import android.app.Application
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.BroadcastReceiver
@@ -58,6 +60,16 @@ class ShroudApplication : Application() {
 
         val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
         registerReceiver(bondReceiver, filter)
+
+        val notificationChannel = NotificationChannel(
+            "DataTransfer", "Data Transfer",
+            NotificationManager.IMPORTANCE_DEFAULT
+        )
+        notificationChannel.description = "Transferring Data..."
+
+        val notificationManager =
+            getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        notificationManager.createNotificationChannel(notificationChannel)
     }
 
     private val bondReceiver = object : BroadcastReceiver() {

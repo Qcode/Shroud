@@ -15,7 +15,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import okio.IOException
 import java.util.UUID
@@ -34,7 +33,6 @@ class ExperimentRepository(
     private val advertiser = adapter.bluetoothLeAdvertiser
     private val bluetoothLeScanner = adapter.bluetoothLeScanner
     private val experimentRunning = MutableStateFlow(false)
-    private val logs: MutableStateFlow<List<String>> = MutableStateFlow(listOf())
 
     private var btServerSocket: BluetoothServerSocket? = null
 
@@ -42,28 +40,34 @@ class ExperimentRepository(
 
     private var payloadSize: Int = 0
 
+    private var loggingCallback: ((String) -> Unit)? = null
+
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) {
             super.onStartSuccess(settingsInEffect)
-            writeLog("Started Advertising")
+            loggingCallback?.invoke("Started Advertising")
         }
 
         override fun onStartFailure(errorCode: Int) {
             super.onStartFailure(errorCode)
-            writeLog("Failed to start advertising, error: $errorCode")
+            loggingCallback?.invoke("Failed to start advertising, error: $errorCode")
             // See reason for failure here https://developer.android.com/reference/android/bluetooth/le/AdvertiseCallback
         }
     }
 
-    suspend fun toggleExperiment(payloadSize: Int, myUUID: String, pairedDevices: List<Device>) {
+    suspend fun toggleExperiment(
+        payloadSize: Int,
+        myUUID: String,
+        pairedDevices: List<Device>,
+        loggingCallback: ((String) -> Unit)
+    ) {
+        this.loggingCallback = loggingCallback
         this.payloadSize = payloadSize
-
-        logs.update { listOf() }
 
         val scanCallback = object : ScanCallback() {
             override fun onScanFailed(errorCode: Int) {
                 super.onScanFailed(errorCode)
-                writeLog("Failed to scan, error: $errorCode")
+                loggingCallback("Failed to scan, error: $errorCode")
                 // See reason here https://developer.android.com/reference/android/bluetooth/le/ScanCallback
             }
 
@@ -73,8 +77,8 @@ class ExperimentRepository(
                     val deviceInfo: Device? =
                         pairedDevices.firstOrNull { it.address == result.device.address }
                     if (!detectedInExperiment.contains(result.device.address) && deviceInfo != null) {
-                        writeLog("Detected Bonded Device, ${result.device.name}")
-                        writeLog(result.device.address)
+                        loggingCallback("Detected Bonded Device, ${result.device.name}")
+                        loggingCallback(result.device.address)
                         detectedInExperiment.add(result.device.address)
                         if (myUUID < deviceInfo.uuid) {
                             return
@@ -88,13 +92,13 @@ class ExperimentRepository(
                         CoroutineScope(Dispatchers.IO).launch {
                             try {
                                 btSocket.connect()
-                                writeLog("Connected as client")
+                                loggingCallback("Connected as client")
                                 transferData(btSocket)
-                                writeLog("Closing Client")
+                                loggingCallback("Closing Client")
                                 btSocket.close()
                             } catch (exception: IOException) {
-                                writeLog("Failed to connect to other device")
-                                writeLog(exception.toString())
+                                loggingCallback("Failed to connect to other device")
+                                loggingCallback(exception.toString())
                             }
                         }
                     }
@@ -104,7 +108,7 @@ class ExperimentRepository(
 
         experimentRunning.value = !experimentRunning.value
         if (experimentRunning.value) {
-            writeLog("Starting Experiment")
+            loggingCallback("Starting Experiment")
             val setParams = AdvertiseSettings.Builder().build()
             val data = AdvertiseData.Builder().setIncludeDeviceName(false).build()
             advertiser.startAdvertising(
@@ -117,9 +121,9 @@ class ExperimentRepository(
                 adapter.listenUsingRfcommWithServiceRecord("Shroud", UUID.fromString(RFCOMM_ID))
 
             if (btServerSocket == null) {
-                writeLog("Could not open RFCOMM Socket")
+                loggingCallback("Could not open RFCOMM Socket")
             } else {
-                writeLog("Listening as Server")
+                loggingCallback("Listening as Server")
                 openRFCOMMServer(btServerSocket!!)
             }
         } else {
@@ -130,25 +134,17 @@ class ExperimentRepository(
         }
     }
 
-    private fun writeLog(newLog: String) {
-        logs.update {
-            val updatedList = it.toMutableList()
-            updatedList.add(newLog)
-            updatedList.toList()
-        }
-    }
-
     private suspend fun openRFCOMMServer(serverSocket: BluetoothServerSocket) {
         try {
             val socket = serverSocket.accept()
             detectedInExperiment.add(socket.remoteDevice.address)
-            writeLog("Connected as Server")
+            loggingCallback?.invoke("Connected as Server")
             transferData(socket)
-            writeLog("Closing Server")
+            loggingCallback?.invoke("Closing Server")
             socket.close()
         } catch (exception: IOException) {
-            writeLog("RFCOMM Server Socket aborted/closed")
-            writeLog(exception.toString())
+            loggingCallback?.invoke("RFCOMM Server Socket aborted/closed")
+            loggingCallback?.invoke(exception.toString())
         }
     }
 
@@ -157,7 +153,7 @@ class ExperimentRepository(
         Random.nextBytes(data)
 
         launch(Dispatchers.IO) {
-            writeLog("Reading payload from other user")
+            loggingCallback?.invoke("Reading payload from other user")
             val bufferToRead = ByteArray(payloadSize)
             var totalBytesRead = 0
             val receiveSize =
@@ -170,14 +166,14 @@ class ExperimentRepository(
                     acceptSize
                 )
                 totalBytesRead += bytesRead
-                writeLog("Total Read $totalBytesRead")
+                loggingCallback?.invoke("Total Read $totalBytesRead")
             }
-            writeLog("Finished reading payload from other user")
+            loggingCallback?.invoke("Finished reading payload from other user")
             val hex = bufferToRead.joinToString(" ") { "%02X".format(it) }
-            writeLog(hex)
+            loggingCallback?.invoke(hex)
         }
         launch(Dispatchers.IO) {
-            writeLog("Writing payload to other user")
+            loggingCallback?.invoke("Writing payload to other user")
             var totalWritten = 0
             val transmitSize =
                 if (btSocket.maxTransmitPacketSize != 0) btSocket.maxTransmitPacketSize else 1024
@@ -189,13 +185,12 @@ class ExperimentRepository(
                     chunkSize
                 )
                 totalWritten += chunkSize
-                writeLog("Total Written $totalWritten")
+                loggingCallback?.invoke("Total Written $totalWritten")
             }
-            writeLog("Finished writing data")
+            loggingCallback?.invoke("Finished writing data")
         }
-        writeLog("Data transfer completed")
+        loggingCallback?.invoke("Data transfer completed")
     }
 
     fun isRunning(): StateFlow<Boolean> = experimentRunning
-    fun getLogs(): StateFlow<List<String>> = logs
 }

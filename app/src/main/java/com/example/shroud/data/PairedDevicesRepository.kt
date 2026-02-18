@@ -1,7 +1,6 @@
 package com.example.shroud.data
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothGatt
 import android.bluetooth.BluetoothGattCallback
@@ -50,7 +49,6 @@ data class PairedDevicesData(
     val myUUID: String
 )
 
-@SuppressLint("MissingPermission")
 class PairedDevicesRepository(
     private val bluetoothManager: BluetoothManager,
     private val dataStore: DataStore<PairedDevicesData>,
