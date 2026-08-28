@@ -14,7 +14,7 @@ The [Building and Data Collection](#building-and-data-collection) section docume
 
 ## Setup
 
-The experiment data is hosted separately due to its size (~13GB). Download `analysis-data.tar.gz` from [Figshare](https://figshare.com/s/a2f979e82708b06f7650) and extract it into the `analysis` directory:
+The experiment data is hosted separately due to its size (~13GB). Download `analysis-data.tar.gz` from the anonymous [Figshare repository](https://figshare.com/s/a2f979e82708b06f7650) and extract it into the `analysis` directory:
 
 ```
 tar -xzf analysis-data.tar.gz -C analysis/
