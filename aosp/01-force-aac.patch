@@ -1,0 +1,15 @@
+diff --git a/android/app/res/values/config.xml b/android/app/res/values/config.xml
+index 7418000e8e..f878f8011a 100644
+--- a/android/app/res/values/config.xml
++++ b/android/app/res/values/config.xml
+@@ -132,8 +132,8 @@
+          value should be unique. -->
+     <integer name="a2dp_source_codec_priority_sbc">1001</integer>
+     <integer name="a2dp_source_codec_priority_aac">2001</integer>
+-    <integer name="a2dp_source_codec_priority_aptx">3001</integer>
+-    <integer name="a2dp_source_codec_priority_aptx_hd">4001</integer>
++    <integer name="a2dp_source_codec_priority_aptx">-1</integer>
++    <integer name="a2dp_source_codec_priority_aptx_hd">-1</integer>
+     <integer name="a2dp_source_codec_priority_ldac">5001</integer>
+     <integer name="a2dp_source_codec_priority_lc3">6001</integer>
+     <integer name="a2dp_source_codec_priority_opus">7001</integer>

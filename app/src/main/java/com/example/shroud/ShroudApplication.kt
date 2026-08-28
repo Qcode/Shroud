@@ -49,6 +49,8 @@ class ShroudApplication : Application() {
     lateinit var settingsRepository: SettingsRepository
     lateinit var pairedDevicesRepository: PairedDevicesRepository
     lateinit var experimentRepository: ExperimentRepository
+    lateinit var shroudReceiver: ShroudReceiver
+
     override fun onCreate() {
         super.onCreate()
         settingsRepository = SettingsRepository(settingsDataStore)
@@ -56,7 +58,23 @@ class ShroudApplication : Application() {
             applicationContext.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
         pairedDevicesRepository =
             PairedDevicesRepository(bluetoothManager, devicesDataStore, applicationContext)
-        experimentRepository = ExperimentRepository(bluetoothManager)
+        experimentRepository = ExperimentRepository(bluetoothManager, applicationContext)
+
+        val shroudReceiver = ShroudReceiver(experimentRepository)
+        val a2dpFilter = IntentFilter("com.example.shroud.BLUETOOTH_DISABLE")
+        a2dpFilter.addAction("com.example.shroud.BLUETOOTH_ENABLE")
+        a2dpFilter.addAction("com.example.shroud.A2DP_CONNECT")
+        a2dpFilter.addAction("com.example.shroud.A2DP_DISCONNECT")
+        a2dpFilter.addAction("com.example.shroud.A2DP_SINK_CONNECT")
+        a2dpFilter.addAction("com.example.shroud.A2DP_SINK_DISCONNECT")
+        a2dpFilter.addAction("com.example.shroud.START_STREAM")
+        a2dpFilter.addAction("com.example.shroud.STOP_STREAM")
+        if (Build.VERSION.SDK_INT >= 33) {
+            //RECEIVER EXPORTED FLAG
+            registerReceiver(shroudReceiver, a2dpFilter, 0x2)
+        } else {
+            registerReceiver(shroudReceiver, a2dpFilter)
+        }
 
         val filter = IntentFilter(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
         registerReceiver(bondReceiver, filter)
@@ -75,11 +93,11 @@ class ShroudApplication : Application() {
     private val bondReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             val device: BluetoothDevice? =
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    intent.getParcelableExtra(
-                        BluetoothDevice.EXTRA_DEVICE,
-                        BluetoothDevice::class.java
-                    )
+                if (Build.VERSION.SDK_INT >= 33) {
+                    Intent::class.java
+                        .getMethod("getParcelableExtra", String::class.java, Class::class.java)
+                        .invoke(intent, BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                            as? BluetoothDevice
                 } else {
                     @Suppress("DEPRECATION")
                     intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)

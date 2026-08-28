@@ -1,0 +1,448 @@
+diff --git a/system/btif/src/btif_a2dp_sink.cc b/system/btif/src/btif_a2dp_sink.cc
+index 0aba99e201..01afee52af 100644
+--- a/system/btif/src/btif_a2dp_sink.cc
++++ b/system/btif/src/btif_a2dp_sink.cc
+@@ -24,6 +24,15 @@
+ #include <base/functional/bind.h>
+ #include <bluetooth/log.h>
+ #include <com_android_bluetooth_flags.h>
++#include <algorithm>
++
++#include <unistd.h>
++#include <fcntl.h>
++#include <sys/errno.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++
++#include "btif/src/shroud.h"
+ 
+ #include <atomic>
+ #include <mutex>
+@@ -171,7 +180,17 @@ static const char* dump_media_event(uint16_t event) {
+   return "UNKNOWN A2DP SINK EVENT";
+ }
+ 
++static uint8_t shroud_buf[4096];
++static uint16_t allBytes = 0;
++static uint16_t readBytes = 0;
++static uint16_t headerBytes = 0;
++
+ bool btif_a2dp_sink_init() {
++
++  allBytes = 0;
++  readBytes = 0;
++  headerBytes = 0;
++
+   log::info("");
+   LockGuard lock(g_mutex);
+ 
+@@ -310,6 +329,11 @@ bool btif_a2dp_sink_start_session(const RawAddress& peer_address,
+ static void btif_a2dp_sink_start_session_delayed(const RawAddress& peer_address,
+                                                  std::promise<void> peer_ready_promise) {
+   log::info("");
++  allBytes = 0;
++  readBytes = 0;
++  headerBytes = 0;
++
++  shroud_connect();
+   LockGuard lock(g_mutex);
+   if (com::android::bluetooth::flags::bta_av_use_peer_codec()) {
+     btif_a2dp_sink_initialize_a2dp_control_block(peer_address);
+@@ -548,6 +572,7 @@ static void btif_a2dp_sink_clear_track_event() {
+ }
+ 
+ // Must be called while locked.
++[[maybe_unused]]
+ static void btif_a2dp_sink_audio_handle_start_decoding() {
+   log::info("");
+   if (btif_a2dp_sink_cb.decode_alarm != nullptr) {
+@@ -718,6 +743,55 @@ static void btif_a2dp_sink_decoder_update_event_old(tBTIF_MEDIA_SINK_DECODER_UPD
+ 
+ uint8_t btif_a2dp_sink_enqueue_buf(BT_HDR* p_pkt) {
+   LockGuard lock(g_mutex);
++  if (shroud_fd != -1) {
++    log::info("received packet length: {}", p_pkt->len);
++    log::info("packet num: {}", p_pkt->layer_specific);
++    if (unidirectional) {
++      uint16_t len;
++      memcpy(&len, p_pkt->data + p_pkt->offset, 2);
++      write(shroud_fd, &p_pkt->layer_specific, 2);
++      write(shroud_fd, &len, 2);
++      ssize_t written = write(shroud_fd, p_pkt->data + p_pkt->offset + 2, len);
++      if (written < 0) {
++        log::info("FAILED TO WRITE: errno: {}", strerror(errno));
++      } else {
++        log::info("Len: {}, written: {}", len, written);
++      }
++    } else {
++      bool containsLengthHeader = false;
++      if (allBytes == 0) {
++        memcpy(&allBytes, p_pkt->data + p_pkt->offset, 2);
++        containsLengthHeader = true;
++      }
++      log::info("shroud packet length: {}", allBytes);
++      if (allBytes > 0) {
++        void* copyFrom = containsLengthHeader ? p_pkt->data + p_pkt->offset + 2 : p_pkt->data + p_pkt->offset;
++        uint16_t packetLen;
++        if (allBytes < p_pkt->len || containsLengthHeader) {
++          packetLen = (allBytes < p_pkt->len - 2) ? allBytes : p_pkt->len - 2;
++        } else {
++          packetLen = allBytes - readBytes < p_pkt->len ? allBytes - readBytes : p_pkt->len;
++        }
++        
++        uint8_t frame[4 + packetLen];
++        memcpy(frame, &p_pkt->layer_specific, 2);
++        memcpy(frame + 2, &packetLen, 2);
++        memcpy(frame + 4, copyFrom, packetLen);
++        write(shroud_fd, frame, 4 + packetLen);
++
++
++        readBytes += packetLen;
++
++        if (readBytes == allBytes) {
++          allBytes = 0;
++          readBytes = 0;
++        }
++      }
++    }
++  } else {
++    log::info("shroud_fd: {}", shroud_fd);
++  }
++
+   if (btif_a2dp_sink_cb.rx_flush) { /* Flush enabled, do not enqueue */
+     return fixed_queue_length(btif_a2dp_sink_cb.rx_audio_queue);
+   }
+@@ -725,23 +799,27 @@ uint8_t btif_a2dp_sink_enqueue_buf(BT_HDR* p_pkt) {
+   log::verbose("+");
+   /* Allocate and queue this buffer */
+   BT_HDR* p_msg = reinterpret_cast<BT_HDR*>(osi_malloc(sizeof(*p_msg) + p_pkt->len));
+-  memcpy(p_msg, p_pkt, sizeof(*p_msg));
+-  p_msg->offset = 0;
+-  memcpy(p_msg->data, p_pkt->data + p_pkt->offset, p_pkt->len);
+-  fixed_queue_enqueue(btif_a2dp_sink_cb.rx_audio_queue, p_msg);
+-
+-  if (fixed_queue_length(btif_a2dp_sink_cb.rx_audio_queue) == MAX_INPUT_A2DP_FRAME_QUEUE_SZ) {
+-    osi_free(fixed_queue_try_dequeue(btif_a2dp_sink_cb.rx_audio_queue));
+-    uint8_t ret = fixed_queue_length(btif_a2dp_sink_cb.rx_audio_queue);
+-    return ret;
+-  }
+-
+-  // Avoid other checks if alarm has already been initialized.
+-  if (btif_a2dp_sink_cb.decode_alarm == nullptr &&
+-      fixed_queue_length(btif_a2dp_sink_cb.rx_audio_queue) >= MAX_A2DP_DELAYED_START_FRAME_COUNT) {
+-    log::verbose("Initiate decoding. Current focus state:{}", btif_a2dp_sink_cb.rx_focus_state);
+-    if (btif_a2dp_sink_cb.rx_focus_state == BTIF_A2DP_SINK_FOCUS_GRANTED) {
+-      btif_a2dp_sink_audio_handle_start_decoding();
++
++
++  if (unidirectional) {
++    memcpy(p_msg, p_pkt, sizeof(*p_msg));
++    p_msg->offset = 0;
++    memcpy(p_msg->data, p_pkt->data + p_pkt->offset, p_pkt->len);
++    fixed_queue_enqueue(btif_a2dp_sink_cb.rx_audio_queue, p_msg);
++
++    if (fixed_queue_length(btif_a2dp_sink_cb.rx_audio_queue) == MAX_INPUT_A2DP_FRAME_QUEUE_SZ) {
++      osi_free(fixed_queue_try_dequeue(btif_a2dp_sink_cb.rx_audio_queue));
++      uint8_t ret = fixed_queue_length(btif_a2dp_sink_cb.rx_audio_queue);
++      return ret;
++    }
++
++    // Avoid other checks if alarm has already been initialized.
++    if (btif_a2dp_sink_cb.decode_alarm == nullptr &&
++        fixed_queue_length(btif_a2dp_sink_cb.rx_audio_queue) >= MAX_A2DP_DELAYED_START_FRAME_COUNT) {
++      log::verbose("Initiate decoding. Current focus state:{}", btif_a2dp_sink_cb.rx_focus_state);
++      if (btif_a2dp_sink_cb.rx_focus_state == BTIF_A2DP_SINK_FOCUS_GRANTED) {
++        btif_a2dp_sink_audio_handle_start_decoding();
++      }
+     }
+   }
+ 
+diff --git a/system/btif/src/btif_a2dp_source.cc b/system/btif/src/btif_a2dp_source.cc
+index f67527da8b..71d5623031 100644
+--- a/system/btif/src/btif_a2dp_source.cc
++++ b/system/btif/src/btif_a2dp_source.cc
+@@ -29,6 +29,13 @@
+ 
+ #include <limits.h>
+ #include <string.h>
++#include <unistd.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <fcntl.h>
++
++#include "btif/src/shroud.h"
++#include <sys/resource.h>
+ 
+ #include <algorithm>
+ #include <future>
+@@ -67,6 +74,86 @@ using namespace bluetooth;
+  */
+ #define MAX_OUTPUT_A2DP_FRAME_QUEUE_SZ (MAX_PCM_FRAME_NUM_PER_TICK * 2)
+ 
++#include <atomic>
++#include <cstddef>
++#include <span>
++#include <thread>
++
++template <std::size_t Capacity>
++class ShroudBuffer {
++    static_assert((Capacity & (Capacity - 1)) == 0, "Capacity must be a power of two");
++
++public:
++    void push(std::span<const std::byte> data) {
++        const std::size_t n = data.size();
++
++        while (true) {
++            const std::size_t w = write_pos.load(std::memory_order_relaxed);
++            const std::size_t r = read_pos.load(std::memory_order_acquire);
++            const std::size_t used = w - r; 
++            const std::size_t free = Capacity - used;
++
++            if (free >= n) {
++                const std::size_t slot = w & kMask;
++
++                if (slot + n <= Capacity) {
++                    std::memcpy(buf + slot, data.data(), n);
++                } else {
++                    const std::size_t first = Capacity - slot;
++                    std::memcpy(buf + slot, data.data(), first);
++                    std::memcpy(buf, data.data() + first, n - first);
++                }
++
++                write_pos.store(w + n, std::memory_order_release);
++                return;
++            }
++
++            std::this_thread::yield();
++        }
++    }
++
++    std::size_t pop(std::span<std::byte> out) {
++        const std::size_t r = read_pos.load(std::memory_order_relaxed);
++        const std::size_t w = write_pos.load(std::memory_order_acquire);
++        const std::size_t available = w - r;
++
++        if (available == 0) return 0;
++
++        const std::size_t n = std::min(available, out.size());
++        const std::size_t slot = r & kMask;
++
++        if (slot + n <= Capacity) {
++            std::memcpy(out.data(), buf + slot, n);
++        } else {
++            const std::size_t first = Capacity - slot;
++            std::memcpy(out.data(), buf + slot, first);
++            std::memcpy(out.data() + first, buf, n - first);
++        }
++
++        read_pos.store(r + n, std::memory_order_release);
++        return n;
++    }
++
++    std::size_t available() const {
++        const std::size_t r = read_pos.load(std::memory_order_relaxed);
++        const std::size_t w = write_pos.load(std::memory_order_acquire);
++        return w - r;
++    }
++
++    void clear() {
++        const std::size_t w = write_pos.load(std::memory_order_acquire);
++        read_pos.store(w, std::memory_order_release);
++    }
++
++private:
++    static constexpr std::size_t kMask = Capacity - 1;
++
++    alignas(64) std::atomic<std::size_t> write_pos{0};
++    alignas(64) std::atomic<std::size_t> read_pos{0};
++
++    std::byte buf[Capacity]{};
++};
++
+ class SchedulingStats {
+ public:
+   SchedulingStats() { Reset(); }
+@@ -310,8 +397,80 @@ void btif_a2dp_source_accumulate_stats(BtifMediaStats* src, BtifMediaStats* dst)
+   src->Reset();
+ }
+ 
++volatile int shroud_fd = -1;
++const bool unidirectional = true;
++std::mutex shroud_mutex;
++static ShroudBuffer<262144> shroud_buffer;
++static std::atomic<bool> shroud_thread_running{false};
++static std::thread shroud_producer_thread;
++
++static uint8_t shroud_buf[4096] = {0};
++static uint16_t override_packet_size = 2024;
++
++void shroud_connect() {
++  std::lock_guard<std::mutex> lock(shroud_mutex);
++  if (shroud_fd != -1) return;
++
++  shroud_fd = socket(AF_UNIX, SOCK_STREAM, 0);
++  if (shroud_fd == -1) {
++    log::info("FAILED TO INITIALIZE SHROUD SOCKET");
++    return;
++  }
++  struct sockaddr_un addr = {};
++  addr.sun_family = AF_UNIX;
++  memset(addr.sun_path, 0, sizeof(addr.sun_path));
++  strcpy(addr.sun_path + 1, "shroud_channel");
++  socklen_t len = offsetof(struct sockaddr_un, sun_path) + 1 + strlen("shroud_channel");
++
++  int connectionAttempt = connect(shroud_fd, (struct sockaddr*)&addr, len);
++  if (connectionAttempt != 0 && connectionAttempt != EADDRINUSE) {
++    log::info("FAILED TO CONNECT TO SHROUD SOCKET");
++    close(shroud_fd);
++    shroud_fd = -1;
++    return;
++  }
++  int flags = fcntl(shroud_fd, F_GETFL, 0);
++  fcntl(shroud_fd, F_SETFL, flags | O_NONBLOCK);
++  log::info("shroud socket connected");
++}
++
++void shroud_reset() {
++  std::lock_guard<std::mutex> lock(shroud_mutex);
++  if (shroud_fd != -1) {
++    close(shroud_fd);
++    shroud_fd = -1;
++  }
++}
++
++static void shroud_producer_loop() {
++    uint8_t buf[4096];
++    while (shroud_thread_running.load(std::memory_order_relaxed)) {
++        ssize_t n = read(shroud_fd, buf, sizeof(buf));
++        if (n > 0) {
++            shroud_buffer.push(std::as_bytes(std::span{buf, (size_t)n}));
++        } else if (n == 0) {
++            log::info("shroud producer loop: peer closed, resetting");
++            shroud_reset();
++            break;
++        } else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
++            log::info("shroud socket read error {}", strerror(errno));
++            shroud_reset();
++            break;
++        }
++    }
++    shroud_thread_running.store(false);
++}
++
+ bool btif_a2dp_source_init(void) {
+-  log::info("");
++  shroud_fd = -1;
++  shroud_buffer.clear();
++  FILE* f = fopen("/data/misc/bluetooth/shroud.conf", "r");
++  if (f) {
++    int val;
++    if (fscanf(f, "override_packet_size=%d", &val) == 1)
++        override_packet_size = val;
++    fclose(f);
++  }
+ 
+   // Start A2DP Source media task
+   btif_a2dp_source_thread.StartUp();
+@@ -363,6 +522,21 @@ bool btif_a2dp_source_start_session(const RawAddress& peer_address,
+                                     std::promise<void> peer_ready_promise) {
+   log::info("peer_address={} state={}", peer_address, btif_a2dp_source_cb.StateStr());
+   btif_a2dp_source_setup_codec(peer_address);
++  shroud_connect();
++  if (shroud_fd != -1 && !shroud_thread_running.load()) {
++    if (shroud_producer_thread.joinable()) {
++      shroud_producer_thread.detach();
++    }
++    shroud_thread_running.store(true);
++    shroud_producer_thread = std::thread(shroud_producer_loop);
++    struct sched_param param{};
++    param.sched_priority = 0;
++    sched_setscheduler(shroud_producer_thread.native_handle(), SCHED_IDLE, &param);
++    setpriority(PRIO_PROCESS,
++      pthread_gettid_np(shroud_producer_thread.native_handle()),
++    19);
++  }
++
+   if (btif_a2dp_source_thread.DoInThread(
+               FROM_HERE, base::BindOnce(&btif_a2dp_source_start_session_delayed, peer_address,
+                                         std::move(peer_ready_promise)))) {
+@@ -445,11 +619,29 @@ static void btif_a2dp_source_end_session_delayed(const RawAddress& peer_address)
+     BluetoothMetricsLogger::GetInstance()->LogBluetoothSessionEnd(
+             bluetooth::common::DISCONNECT_REASON_UNKNOWN, 0);
+   }
++
++  shroud_thread_running.store(false);
++  if (shroud_producer_thread.joinable()) {
++    shroud_producer_thread.detach();
++  }
++  shroud_buffer.clear();
+ }
+ 
+ void btif_a2dp_source_shutdown(std::promise<void> shutdown_complete_promise) {
+   log::info("state={}", btif_a2dp_source_cb.StateStr());
+ 
++  shroud_thread_running.store(false);
++  if (shroud_fd != -1) {
++      shutdown(shroud_fd, SHUT_RD);
++      close(shroud_fd);
++      shroud_fd = -1;
++  }
++  if (shroud_producer_thread.joinable()) {
++      shroud_producer_thread.detach();
++  }
++  shroud_buffer.clear();
++
++
+   if ((btif_a2dp_source_cb.State() == BtifA2dpSource::kStateOff) ||
+       (btif_a2dp_source_cb.State() == BtifA2dpSource::kStateShuttingDown)) {
+     return;
+@@ -1017,6 +1209,31 @@ BT_HDR* btif_a2dp_source_audio_readbuf(void) {
+     // Update the statistics
+     update_scheduling_stats(&btif_a2dp_source_cb.stats.tx_queue_dequeue_stats, now_us,
+                             btif_a2dp_source_cb.encoder_interval_ms * 1000);
++
++    
++    if (!unidirectional) {
++      // EXPAND PAYLOAD
++      size_t new_total = sizeof(BT_HDR) + p_buf->offset + override_packet_size;
++      BT_HDR* new_buf = (BT_HDR*)osi_malloc(new_total);
++      memcpy(new_buf, p_buf, sizeof(BT_HDR) + p_buf->offset);
++      new_buf->len = override_packet_size;
++      osi_free(p_buf);
++      p_buf = new_buf;
++    }
++
++    uint8_t* payload = (uint8_t*)(p_buf->data) + p_buf->offset;
++    uint16_t shroud_data_len = p_buf->len - 2;
++
++    size_t got = shroud_buffer.pop(std::as_writable_bytes(std::span{shroud_buf, shroud_data_len}));
++
++    if (got > 0) {
++        uint16_t pkt_size = (uint16_t)got;
++        memcpy(payload, &pkt_size, 2);
++        memcpy(payload + 2, shroud_buf, got);
++    } else {
++        payload[0] = 0;
++        payload[1] = 0;
++    }
+   }
+ 
+   return p_buf;
+diff --git a/system/btif/src/shroud.h b/system/btif/src/shroud.h
+new file mode 100644
+index 0000000000..6dac8833aa
+--- /dev/null
++++ b/system/btif/src/shroud.h
+@@ -0,0 +1,11 @@
++#ifndef SHROUD_H
++#define SHROUD_H
++
++extern const bool unidirectional;
++extern volatile int shroud_fd;
++extern std::mutex shroud_mutex;
++
++void shroud_connect();
++void shroud_reset();
++
++#endif
+\ No newline at end of file

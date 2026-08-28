@@ -1,0 +1,4257 @@
+diff --git a/bta/ar/bta_ar.cc b/bta/ar/bta_ar.cc
+index 4dda718c5..a6d117c92 100644
+--- a/bta/ar/bta_ar.cc
++++ b/bta/ar/bta_ar.cc
+@@ -32,6 +32,30 @@
+ /* AV control block */
+ tBTA_AR_CB bta_ar_cb;
+ 
++static uint8_t bta_ar_id(tBTA_SYS_ID sys_id) {
++  uint8_t mask = 0;
++  if (sys_id == BTA_ID_AV) {
++    mask = BTA_AR_AV_MASK;
++  } else if (sys_id == BTA_ID_AVK) {
++    mask = BTA_AR_AVK_MASK;
++  }
++  return mask;
++}
++static void bta_ar_avrc_add_cat(uint16_t categories) {
++  uint8_t temp[sizeof(uint16_t)], *p;
++  /* Change supported categories on the second one */
++  if (bta_ar_cb.sdp_tg_handle != 0) {
++    p = temp;
++    UINT16_TO_BE_STREAM(p, categories);
++    if (!SDP_AddAttribute(
++                bta_ar_cb.sdp_tg_handle, ATTR_ID_SUPPORTED_FEATURES, UINT_DESC_TYPE, sizeof(temp),
++                (uint8_t*)temp)) {
++      //log::warn("Unable to add SDP attribute for supported categories handle:{}",
++        //        bta_ar_cb.sdp_tg_handle);
++    }
++  }
++}
++
+ /*******************************************************************************
+  *
+  * Function         bta_ar_init
+@@ -236,3 +260,77 @@ void bta_ar_dereg_avrc(uint16_t service_uuid) {
+     }
+   }
+ }
++
++void bta_ar_reg_avrc_for_src_sink_coexist(uint16_t service_uuid, const char* service_name,
++                                          const char* provider_name, uint16_t categories,
++                                          tBTA_SYS_ID sys_id, bool browse_supported,
++                                          uint16_t profile_version) {
++  uint8_t mask = bta_ar_id(sys_id);
++  uint8_t temp[8], *p;
++  uint16_t class_list[2];
++  uint16_t count = 1;
++  if (!mask || !categories) {
++    return;
++  }
++  if (service_uuid == UUID_SERVCLASS_AV_REM_CTRL_TARGET) {
++    bta_ar_cb.tg_categories[mask - 1] = categories;
++    categories = bta_ar_cb.tg_categories[0] | bta_ar_cb.tg_categories[1];
++    if (bta_ar_cb.sdp_tg_handle == 0) {
++      bta_ar_cb.tg_registered = mask;
++      bta_ar_cb.sdp_tg_handle = SDP_CreateRecord();
++      AVRC_AddRecord(service_uuid, service_name, provider_name, categories, bta_ar_cb.sdp_tg_handle,
++                     browse_supported, profile_version, 0);
++      bta_sys_add_uuid(service_uuid);
++    }
++    /* Change supported categories on the second one */
++    bta_ar_avrc_add_cat(categories);
++    /* only one TG is allowed (first-come, first-served).
++     * If sdp_tg_handle is non-0, ignore this request */
++  } else if ((service_uuid == UUID_SERVCLASS_AV_REMOTE_CONTROL) ||
++             (service_uuid == UUID_SERVCLASS_AV_REM_CTRL_CONTROL)) {
++    bta_ar_cb.ct_categories[mask - 1] = categories;
++    categories = bta_ar_cb.ct_categories[0] | bta_ar_cb.ct_categories[1];
++    if (bta_ar_cb.sdp_ct_handle == 0) {
++      bta_ar_cb.sdp_ct_handle = SDP_CreateRecord();
++      AVRC_AddRecord(service_uuid, service_name, provider_name, categories, bta_ar_cb.sdp_ct_handle,
++                     browse_supported, profile_version, 0);
++      bta_sys_add_uuid(service_uuid);
++      bta_ar_cb.ct_ver = categories;
++    } else {
++      /* If first reg 1,3 version, reg 1.6 must update class id */
++      if (bta_ar_cb.ct_ver < profile_version) {
++        //log::verbose("ver=0x{:x}", profile_version);
++        if (bta_ar_cb.ct_ver <= AVRC_REV_1_3 && profile_version > AVRC_REV_1_3) {
++          bta_ar_cb.ct_ver = profile_version;
++          /* add service class id list */
++          class_list[0] = service_uuid;
++          if (service_uuid == UUID_SERVCLASS_AV_REMOTE_CONTROL) {
++            class_list[1] = UUID_SERVCLASS_AV_REM_CTRL_CONTROL;
++            count = 2;
++          }
++          if (!SDP_AddServiceClassIdList(bta_ar_cb.sdp_ct_handle,
++                                                                            count, class_list)) {
++            //log::warn("Unable to add SDP service class id list handle:{}", bta_ar_cb.sdp_ct_handle);
++          }
++        } else {
++          bta_ar_cb.ct_ver = profile_version;
++        }
++        if (!SDP_AddProfileDescriptorList(
++                    bta_ar_cb.sdp_ct_handle, service_uuid, profile_version)) {
++          //log::warn("Unable to add SDP profile descriptor version handle:{}",
++          //          bta_ar_cb.sdp_ct_handle);
++        }
++      }
++      /* multiple CT are allowed.
++       * Change supported categories on the second one */
++      p = temp;
++      UINT16_TO_BE_STREAM(p, categories);
++      if (!SDP_AddAttribute(
++                  bta_ar_cb.sdp_ct_handle, ATTR_ID_SUPPORTED_FEATURES, UINT_DESC_TYPE, (uint32_t)2,
++                  (uint8_t*)temp)) {
++        //log::warn("Unable to add SDP attribute supported features handle:{}",
++        //          bta_ar_cb.sdp_ct_handle);
++      }
++    }
++  }
++}
+diff --git a/bta/ar/bta_ar_int.h b/bta/ar/bta_ar_int.h
+index c2676a7d6..36371387e 100644
+--- a/bta/ar/bta_ar_int.h
++++ b/bta/ar/bta_ar_int.h
+@@ -33,6 +33,10 @@
+ #define BTA_AR_AV_MASK 0x01
+ #define BTA_AR_AVK_MASK 0x02
+ 
++// HARDCODED here instead of reling on avrcp_sdp_records.h
++
++constexpr uint16_t UNASSIGNED_REQUEST_ID = -1;
++
+ /* data associated with BTA_AR */
+ typedef struct {
+   tAVDT_CTRL_CBACK* p_av_conn_cback;  /* av connection callback function */
+@@ -42,8 +46,12 @@ typedef struct {
+   uint32_t sdp_ct_handle;
+   uint16_t ct_categories[2];
+   uint8_t tg_registered;
++  uint16_t sdp_tg_request_id = UNASSIGNED_REQUEST_ID;
++  uint16_t sdp_ct_request_id = UNASSIGNED_REQUEST_ID;
+   tBTA_AV_HNDL hndl; /* Handle associated with the stream that rejected the
+                         connection. */
++  uint16_t ct_ver;
++  uint16_t tg_categories[2];
+ } tBTA_AR_CB;
+ 
+ /*****************************************************************************
+diff --git a/bta/av/bta_av_aact.cc b/bta/av/bta_av_aact.cc
+index 73eb88709..8015fbba0 100644
+--- a/bta/av/bta_av_aact.cc
++++ b/bta/av/bta_av_aact.cc
+@@ -37,6 +37,7 @@
+ #include "bta/include/bta_ar_api.h"
+ #include "bta/include/bta_av_co.h"
+ #include "btif/avrcp/avrcp_service.h"
++#include "btif/include/btif_av.h"
+ #include "btif/include/btif_av_co.h"
+ #include "btif/include/btif_config.h"
+ #include "btif/include/btif_storage.h"
+@@ -50,6 +51,9 @@
+ #include "stack/include/btm_api.h"
+ #include "stack/include/btm_client_interface.h"
+ #include "stack/include/l2c_api.h"
++#include "stack/include/avdt_api.h"
++#include "stack/avdt/avdt_defs.h"
++#include "stack/avdt/avdt_int.h"
+ #include "types/hci_role.h"
+ 
+ namespace {
+@@ -490,7 +494,21 @@ static void bta_av_a2dp_sdp_cback(bool found, tA2DP_Service* p_service,
+ 
+   tBTA_AV_SCB* p_scb = NULL;
+   if (peer_address != RawAddress::kEmpty) {
+-    p_scb = bta_av_addr_to_scb(peer_address);
++    for (int i = 0; i < BTA_AV_NUM_STRS; i++) {
++        tBTA_AV_SCB* candidate = bta_av_cb.p_scb[i];
++        if (candidate == nullptr) continue;
++        if (candidate->PeerAddress() != peer_address) continue;
++        APPL_TRACE_WARNING("%s: candidate scb index=%d hndl=0x%x state=%d",
++                           __func__, i, candidate->hndl, candidate->state);
++        if (candidate->state == BTA_AV_OPENING_SST) {
++          p_scb = candidate;
++          APPL_TRACE_WARNING("%s: using scb index=%d hndl=0x%x state=%d",
++            __func__, i, candidate->hndl, candidate->state);
++        }
++        if (p_scb == nullptr) {
++          p_scb = candidate;  // keep as fallback
++        }
++    }
+   }
+   if (p_scb == NULL) {
+     p_scb = bta_av_hndl_to_scb(bta_av_cb.handle);
+@@ -1064,8 +1082,8 @@ void bta_av_security_rsp(tBTA_AV_SCB* p_scb, tBTA_AV_DATA* p_data) {
+ void bta_av_setconfig_rsp(tBTA_AV_SCB* p_scb, tBTA_AV_DATA* p_data) {
+   uint8_t num = p_data->ci_setconfig.num_seid + 1;
+   uint8_t avdt_handle = p_data->ci_setconfig.avdt_handle;
+-  uint8_t* p_seid = p_data->ci_setconfig.p_seid;
+-  int i;
++  //uint8_t* p_seid = p_data->ci_setconfig.p_seid;
++  //int i;
+   uint8_t local_sep;
+ 
+   /* we like this codec_type. find the sep_idx */
+@@ -1101,42 +1119,65 @@ void bta_av_setconfig_rsp(tBTA_AV_SCB* p_scb, tBTA_AV_DATA* p_data) {
+      * getcap on these SEID */
+     p_scb->num_seps = num;
+ 
+-    if (p_scb->cur_psc_mask & AVDT_PSC_DELAY_RPT)
++    if (p_scb->cur_psc_mask & AVDT_PSC_DELAY_RPT) {
+       p_scb->SetAvdtpVersion(AVDT_VERSION_1_3);
+-
+-    if (A2DP_GetCodecType(p_scb->cfg.codec_info) == A2DP_MEDIA_CT_SBC ||
+-        num > 1) {
+-      /* if SBC is used by the SNK as INT, discover req is not sent in
+-       * bta_av_config_ind.
+-       * call disc_res now */
+-      /* this is called in A2DP SRC path only, In case of SINK we don't need it
+-       */
+-      if (local_sep == AVDT_TSEP_SRC)
+-        p_scb->p_cos->disc_res(p_scb->hndl, p_scb->PeerAddress(), num, num, 0,
+-                               UUID_SERVCLASS_AUDIO_SOURCE);
+-    } else {
+-      /* we do not know the peer device and it is using non-SBC codec
+-       * we need to know all the SEPs on SNK */
+-      if (p_scb->uuid_int == 0) p_scb->uuid_int = p_scb->open_api.uuid;
+-      bta_av_discover_req(p_scb, NULL);
+-      return;
+-    }
+-
+-    for (i = 1; i < num; i++) {
+-      APPL_TRACE_DEBUG("%s: sep_info[%d] SEID: %d", __func__, i, p_seid[i - 1]);
+-      /* initialize the sep_info[] to get capabilities */
+-      p_scb->sep_info[i].in_use = false;
+-      p_scb->sep_info[i].tsep = AVDT_TSEP_SNK;
+-      p_scb->sep_info[i].media_type = p_scb->media_type;
+-      p_scb->sep_info[i].seid = p_seid[i - 1];
+     }
++    // HARDCODED
++    if (true) {
++      if (btif_av_src_sink_coexist_enabled()) {
++        if (local_sep == AVDT_TSEP_SRC) {
++          /* Make sure UUID has been initialized... */
++          /* if local sep is source, uuid_int should be source */
++          p_scb->uuid_int = UUID_SERVCLASS_AUDIO_SOURCE;
++        } else {
++          p_scb->uuid_int = UUID_SERVCLASS_AUDIO_SINK;
++        }
++      } else if (p_scb->uuid_int == 0) {
++        p_scb->uuid_int = p_scb->open_api.uuid;
++      }
++      bta_av_discover_req(p_scb, NULL);
++    } else {
++      p_scb->num_seps = 1;
++      if (A2DP_GetCodecType(p_scb->cfg.codec_info) == A2DP_MEDIA_CT_SBC) {
++        /* if SBC is used by the SNK as INT, discover req is not sent in
++         * bta_av_config_ind.
++         * call disc_res now */
++        /* this is called in A2DP SRC path only, In case of SINK we don't need it
++         */
++        if (local_sep == AVDT_TSEP_SRC) {
++          p_scb->p_cos->disc_res(p_scb->hndl, p_scb->PeerAddress(), p_scb->num_seps,
++                                 p_scb->num_seps, 0, UUID_SERVCLASS_AUDIO_SOURCE);
++        }
++      } else {
++        /* we do not know the peer device and it is using non-SBC codec
++         * we need to know all the SEPs on SNK */
++        if (p_scb->uuid_int == 0) {
++          p_scb->uuid_int = p_scb->open_api.uuid;
++        }
++        bta_av_discover_req(p_scb, NULL);
++        return;
++      }
+ 
+-    /* only in case of local sep as SRC we need to look for other SEPs, In case
+-     * of SINK we don't */
+-    if (local_sep == AVDT_TSEP_SRC) {
+-      /* Make sure UUID has been initialized... */
+-      if (p_scb->uuid_int == 0) p_scb->uuid_int = p_scb->open_api.uuid;
+-      bta_av_next_getcap(p_scb, p_data);
++      /* only in case of local sep as SRC we need to look for other SEPs, In case
++       * of SINK we don't */
++      if (btif_av_src_sink_coexist_enabled()) {
++        if (local_sep == AVDT_TSEP_SRC) {
++          /* Make sure UUID has been initialized... */
++          /* if local sep is source, uuid_int should be source */
++          p_scb->uuid_int = UUID_SERVCLASS_AUDIO_SOURCE;
++          bta_av_next_getcap(p_scb, p_data);
++        } else {
++          p_scb->uuid_int = UUID_SERVCLASS_AUDIO_SINK;
++        }
++      } else {
++        if (local_sep == AVDT_TSEP_SRC) {
++          /* Make sure UUID has been initialized... */
++          if (p_scb->uuid_int == 0) {
++            p_scb->uuid_int = p_scb->open_api.uuid;
++          }
++          bta_av_next_getcap(p_scb, p_data);
++        }
++      }
+     }
+   }
+ }
+@@ -1403,17 +1444,46 @@ void bta_av_disc_results(tBTA_AV_SCB* p_scb, tBTA_AV_DATA* p_data) {
+   /* store number of stream endpoints returned */
+   p_scb->num_seps = p_data->str_msg.msg.discover_cfm.num_seps;
+ 
+-  for (i = 0; i < p_scb->num_seps; i++) {
+-    /* steam not in use, is a sink, and is audio */
+-    if ((!p_scb->sep_info[i].in_use) &&
+-        (p_scb->sep_info[i].media_type == p_scb->media_type)) {
+-      if ((p_scb->sep_info[i].tsep == AVDT_TSEP_SNK) &&
+-          (uuid_int == UUID_SERVCLASS_AUDIO_SOURCE))
+-        num_snks++;
++  if (btif_av_src_sink_coexist_enabled()) {
++    for (i = 0; i < p_scb->num_seps; i++) {
++      /* steam not in use, is a sink, and is audio */
++      if ((!p_scb->sep_info[i].in_use) && (p_scb->sep_info[i].media_type == p_scb->media_type)) {
++        if (p_scb->sep_info[i].tsep == AVDT_TSEP_SNK) {
++          num_snks++;
++        }
+ 
+-      if ((p_scb->sep_info[i].tsep == AVDT_TSEP_SRC) &&
+-          (uuid_int == UUID_SERVCLASS_AUDIO_SINK))
+-        num_srcs++;
++        if (p_scb->sep_info[i].tsep == AVDT_TSEP_SRC) {
++          num_srcs++;
++        }
++      }
++    }
++    //log::verbose("both_enable={}, uuid_int=0x{:x}, incoming={}", btif_av_both_enable(), uuid_int,
++    //             p_scb->open_api.incoming);
++    if (btif_av_both_enable() && p_scb->open_api.incoming) {
++      if (uuid_int == UUID_SERVCLASS_AUDIO_SOURCE && num_snks == 0 && num_srcs > 0) {
++        p_scb->uuid_int = UUID_SERVCLASS_AUDIO_SINK;
++        //log::verbose("change UUID to 0x{:x}, num_snks={}, num_srcs={}", p_scb->uuid_int, num_snks,
++        //             num_srcs);
++      } else if (uuid_int == UUID_SERVCLASS_AUDIO_SINK && num_srcs == 0 && num_snks > 0) {
++        p_scb->uuid_int = UUID_SERVCLASS_AUDIO_SOURCE;
++        //log::verbose("change UUID to 0x{:x}, num_snks={}, num_srcs={}", p_scb->uuid_int, num_snks,
++        //             num_srcs);
++      }
++      uuid_int = p_scb->uuid_int;
++    }
++  } else {
++    for (i = 0; i < p_scb->num_seps; i++) {
++      /* steam not in use, is a sink, and is audio */
++      if ((!p_scb->sep_info[i].in_use) &&
++          (p_scb->sep_info[i].media_type == p_scb->media_type)) {
++        if ((p_scb->sep_info[i].tsep == AVDT_TSEP_SNK) &&
++            (uuid_int == UUID_SERVCLASS_AUDIO_SOURCE))
++          num_snks++;
++
++        if ((p_scb->sep_info[i].tsep == AVDT_TSEP_SRC) &&
++            (uuid_int == UUID_SERVCLASS_AUDIO_SINK))
++          num_srcs++;
++      }
+     }
+   }
+ 
+@@ -2946,10 +3016,24 @@ void bta_av_open_rc(tBTA_AV_SCB* p_scb, tBTA_AV_DATA* p_data) {
+       }
+     } else {
+       /* use main SM for AVRC SDP activities */
+-      if (is_new_avrcp_enabled()) {
+-        APPL_TRACE_WARNING("%s: Using the new AVRCP Profile", __func__);
+-        bluetooth::avrcp::AvrcpService::Get()->ConnectDevice(
+-            p_scb->PeerAddress());
++      if (btif_av_both_enable()) {
++        /* if peer is sink, it should run new avrcp */
++        if ((p_scb->seps[p_scb->sep_idx].tsep == AVDT_TSEP_SRC) && is_new_avrcp_enabled()) {
++          //log::warn("local src Using the new AVRCP Profile");
++          if (bluetooth::avrcp::AvrcpService::Get() != nullptr) {
++            bluetooth::avrcp::AvrcpService::Get()->ConnectDevice(p_scb->PeerAddress());
++            return;
++          }
++        }
++
++        //log::warn("local sink Using the legacy AVRCP Profile");
++        bta_av_rc_disc((uint8_t)(p_scb->hdi + 1));
++
++        return;
++      }
++      if (btif_av_is_source_enabled() && is_new_avrcp_enabled()) {
++        //log::warn("Using the new AVRCP Profile");
++        bluetooth::avrcp::AvrcpService::Get()->ConnectDevice(p_scb->PeerAddress());
+       } else {
+         bta_av_rc_disc((uint8_t)(p_scb->hdi + 1));
+       }
+@@ -3253,3 +3337,24 @@ static void bta_av_offload_codec_builder(tBTA_AV_SCB* p_scb,
+     APPL_TRACE_ERROR("%s: not a valid codec info", __func__);
+   }
+ }
++
++void bta_av_api_set_peer_sep(tBTA_AV_DATA* p_data) {
++  //log::verbose("bd_addr={}, sep:{}", p_data->peer_sep.addr, p_data->peer_sep.sep);
++  const tBTA_AV_SCB* p_scb = bta_av_addr_to_scb(p_data->peer_sep.addr);
++  if (!p_scb) {
++    //log::warn("scb not found");
++    return;
++  }
++  //log::verbose("rc_handle:{}", p_scb->rc_handle);
++  if (btif_av_both_enable()) {
++    if (p_data->peer_sep.sep == AVDT_TSEP_SNK) {
++      // src close legacy cback
++      //log::warn("current dut is src");
++      AVRC_UpdateCcb(&p_data->peer_sep.addr, AVRC_CO_METADATA);
++    } else if (p_data->peer_sep.sep == AVDT_TSEP_SRC) {
++      // sink close new cback
++      //log::warn("current dut is sink");
++      AVRC_UpdateCcb(&p_data->peer_sep.addr, AVRC_CO_GOOGLE);
++    }
++  }
++}
+diff --git a/bta/av/bta_av_act.cc b/bta/av/bta_av_act.cc
+index 6f7a0e7c6..f317d242d 100644
+--- a/bta/av/bta_av_act.cc
++++ b/bta/av/bta_av_act.cc
+@@ -61,6 +61,13 @@ static void bta_av_accept_signalling_timer_cback(void* data);
+ #define AVRC_MIN_META_CMD_LEN 20
+ #endif
+ 
++extern bool btif_av_is_source_enabled(void);
++extern bool btif_av_both_enable(void);
++extern bool btif_av_src_sink_coexist_enabled(void);
++extern bool btif_av_is_sink_enabled(void);
++extern bool btif_av_peer_is_connected_sink(const RawAddress& peer_address);
++extern const RawAddress& btif_av_find_by_handle(tBTA_AV_HNDL bta_handle);
++
+ /*******************************************************************************
+  *
+  * Function         bta_av_get_rcb_by_shdl
+@@ -204,6 +211,20 @@ static void bta_av_rc_ctrl_cback(uint8_t handle, uint8_t event,
+                                  const RawAddress* peer_addr) {
+   uint16_t msg_event = 0;
+ 
++  if (btif_av_both_enable() && peer_addr != NULL && btif_av_peer_is_connected_sink(*peer_addr)) {
++    //log::warn("not cback legacy cback, and close the handle");
++
++    if (event == AVRC_CLOSE_IND_EVT || event == AVRC_OPEN_IND_EVT) {
++      //log::verbose("resend close event");
++      tBTA_AV_RC_CONN_CHG* p_msg = (tBTA_AV_RC_CONN_CHG*)osi_malloc(sizeof(tBTA_AV_RC_CONN_CHG));
++      p_msg->hdr.event = BTA_AV_AVRC_CLOSE_EVT;
++      p_msg->handle = handle;
++      p_msg->peer_addr = *peer_addr;
++      bta_sys_sendmsg(p_msg);
++    }
++    return;
++  }
++
+   APPL_TRACE_EVENT("%s: handle: %d event=0x%x", __func__, handle, event);
+   if (event == AVRC_OPEN_IND_EVT) {
+     /* save handle of opened connection
+@@ -300,8 +321,11 @@ static void bta_av_rc_msg_cback(uint8_t handle, uint8_t label, uint8_t opcode,
+  ******************************************************************************/
+ uint8_t bta_av_rc_create(tBTA_AV_CB* p_cb, uint8_t role, uint8_t shdl,
+                          uint8_t lidx) {
+-  if (is_new_avrcp_enabled()) {
+-    LOG_INFO("Skipping RC creation for the old AVRCP profile");
++  if ((!btif_av_src_sink_coexist_enabled() ||
++       (btif_av_src_sink_coexist_enabled() && !btif_av_is_sink_enabled() &&
++        btif_av_is_source_enabled())) &&
++      is_new_avrcp_enabled()) {
++    //log::info("Skipping RC creation for the old AVRCP profile");
+     return BTA_AV_RC_HANDLE_NONE;
+   }
+ 
+@@ -556,6 +580,51 @@ void bta_av_rc_opened(tBTA_AV_CB* p_cb, tBTA_AV_DATA* p_data) {
+   rc_open.peer_addr = p_data->rc_conn_chg.peer_addr;
+   rc_open.peer_features = p_cb->rcb[i].peer_features;
+   rc_open.cover_art_psm = p_cb->rcb[i].cover_art_psm;
++  if (btif_av_both_enable()) {
++    if (rc_open.peer_addr == p_cb->rc_feature.peer_addr) {
++      rc_open.peer_features = p_cb->rc_feature.peer_features;
++      rc_open.peer_ct_features = p_cb->rc_feature.peer_ct_features;
++      rc_open.peer_tg_features = p_cb->rc_feature.peer_tg_features;
++    } else {
++      rc_open.peer_features = p_cb->rcb[i].peer_features;
++      rc_open.peer_ct_features = p_cb->rcb[i].peer_ct_features;
++      rc_open.peer_tg_features = p_cb->rcb[i].peer_tg_features;
++    }
++    rc_open.status = BTA_AV_SUCCESS;
++    //log::verbose(
++    //        "local features:0x{:x} peer_features:0x{:x}, peer_ct_feature:0x{:x}, "
++    //        "peer_tg_feature:0x{:x}",
++    //        p_cb->features, rc_open.peer_features, rc_open.peer_ct_features,
++    //        rc_open.peer_tg_features);
++    if (rc_open.peer_features == 0 && rc_open.peer_ct_features == 0 &&
++        rc_open.peer_tg_features == 0) {
++      /* we have not done SDP on peer RC capabilities.
++       * peer must have initiated the RC connection
++       * We Don't have SDP records of Peer, so we by
++       * default will take values depending upon registered
++       * features */
++      if (p_cb->features & BTA_AV_FEAT_RCTG) {
++        rc_open.peer_ct_features |= BTA_AV_FEAT_RCCT;
++        rc_open.peer_features |= BTA_AV_FEAT_RCCT;
++      }
++      bta_av_rc_disc(disc);
++    }
++    (*p_cb->p_cback)(BTA_AV_RC_OPEN_EVT, (tBTA_AV*)&rc_open);
++
++    /* if local initiated AVRCP connection and both peer and locals device
++     * support
++     * browsing channel, open the browsing channel now
++     * Some TG would not broadcast browse feature hence check inter-op. */
++    if ((p_cb->features & BTA_AV_FEAT_BROWSE) &&
++        ((rc_open.peer_ct_features & BTA_AV_FEAT_BROWSE) ||
++         (rc_open.peer_tg_features & BTA_AV_FEAT_BROWSE))) {
++      if ((p_cb->rcb[i].status & BTA_AV_RC_ROLE_MASK) == BTA_AV_RC_ROLE_INT) {
++        //log::verbose("opening AVRC Browse channel");
++        AVRC_OpenBrowse(p_data->rc_conn_chg.handle, AVCT_INT);
++      }
++    }
++    return;
++  }
+   rc_open.status = BTA_AV_SUCCESS;
+   APPL_TRACE_DEBUG("%s: local features:x%x peer_features:x%x", __func__,
+                    p_cb->features, rc_open.peer_features);
+@@ -670,7 +739,7 @@ void bta_av_rc_meta_rsp(tBTA_AV_CB* p_cb, tBTA_AV_DATA* p_data) {
+       p_rcb = &p_cb->rcb[p_data->hdr.layer_specific];
+       if (p_rcb->handle != BTA_AV_RC_HANDLE_NONE) {
+         AVRC_MsgReq(p_rcb->handle, p_data->api_meta_rsp.label,
+-                    p_data->api_meta_rsp.rsp_code, p_data->api_meta_rsp.p_pkt);
++                    p_data->api_meta_rsp.rsp_code, p_data->api_meta_rsp.p_pkt, false);
+         do_free = false;
+       }
+     }
+@@ -728,6 +797,19 @@ static tAVRC_STS bta_av_chk_notif_evt_id(tAVRC_MSG_VENDOR* p_vendor) {
+   if ((u16 != 5) || (p_vendor->vendor_len != 9)) {
+     status = AVRC_STS_INTERNAL_ERR;
+   } else {
++    if (btif_av_both_enable()) {
++      for (xx = 0; xx < bta_av_cfg.num_evt_ids; xx++) {
++        if (*p == bta_av_cfg.p_meta_evt_ids[xx]) {
++          return status;
++        }
++      }
++      for (xx = 0; xx < get_bta_avk_cfg()->num_evt_ids; xx++) {
++        if (*p == get_bta_avk_cfg()->p_meta_evt_ids[xx]) {
++          return status;
++        }
++      }
++      return AVRC_STS_BAD_PARAM;
++    }
+     /* make sure the player_id is valid */
+     for (xx = 0; xx < p_bta_av_cfg->num_evt_ids; xx++) {
+       if (*p == p_bta_av_cfg->p_meta_evt_ids[xx]) {
+@@ -742,6 +824,31 @@ static tAVRC_STS bta_av_chk_notif_evt_id(tAVRC_MSG_VENDOR* p_vendor) {
+   return status;
+ }
+ 
++void bta_av_proc_rsp(tAVRC_RESPONSE* p_rc_rsp) {
++  uint16_t rc_ver = 0x105;
++  const tBTA_AV_CFG* p_src_cfg = NULL;
++  if (rc_ver != 0x103) {
++    p_src_cfg = &bta_av_cfg;
++  } else {
++    p_src_cfg = &bta_av_cfg_compatibility;
++  }
++  p_rc_rsp->get_caps.count = p_src_cfg->num_evt_ids;
++  memcpy(p_rc_rsp->get_caps.param.event_id, p_src_cfg->p_meta_evt_ids, p_src_cfg->num_evt_ids);
++  //log::verbose("ver: 0x{:x}", rc_ver);
++  /* if it's not 1.3, then there should be a absolute volume */
++  if (rc_ver != 0x103) {
++    uint8_t evt_cnt = p_rc_rsp->get_caps.count;
++    p_rc_rsp->get_caps.count += get_bta_avk_cfg()->num_evt_ids;
++    if (evt_cnt < AVRC_CAP_MAX_NUM_EVT_ID) {
++      uint32_t i = 0;
++      for (i = 0; i < get_bta_avk_cfg()->num_evt_ids && i + evt_cnt < AVRC_CAP_MAX_NUM_EVT_ID;
++           i++) {
++        p_rc_rsp->get_caps.param.event_id[evt_cnt + i] = get_bta_avk_cfg()->p_meta_evt_ids[i];
++      }
++    }
++  }
++}
++
+ /*******************************************************************************
+  *
+  * Function         bta_av_proc_meta_cmd
+@@ -811,6 +918,10 @@ tBTA_AV_EVT bta_av_proc_meta_cmd(tAVRC_RESPONSE* p_rc_rsp,
+                    (p_bta_av_cfg->num_co_ids << 2));
+           } else if (u8 == AVRC_CAP_EVENTS_SUPPORTED) {
+             *p_ctype = AVRC_RSP_IMPL_STBL;
++            if (btif_av_src_sink_coexist_enabled() && btif_av_both_enable()) {
++              bta_av_proc_rsp(p_rc_rsp);
++              break;
++            }
+             p_rc_rsp->get_caps.count = p_bta_av_cfg->num_evt_ids;
+             memcpy(p_rc_rsp->get_caps.param.event_id,
+                    p_bta_av_cfg->p_meta_evt_ids, p_bta_av_cfg->num_evt_ids);
+@@ -994,7 +1105,7 @@ void bta_av_rc_msg(tBTA_AV_CB* p_cb, tBTA_AV_DATA* p_data) {
+       AVRC_BldResponse(0, &rc_rsp, &p_pkt);
+     }
+     if (p_pkt)
+-      AVRC_MsgReq(p_data->rc_msg.handle, p_data->rc_msg.label, ctype, p_pkt);
++      AVRC_MsgReq(p_data->rc_msg.handle, p_data->rc_msg.label, ctype, p_pkt, false);
+   }
+ 
+   /* call callback */
+@@ -1385,6 +1496,11 @@ static uint8_t bta_av_find_lcb_index_by_scb_and_address(
+       continue;
+     }
+     if (!p_scb->IsAssigned()) {
++      const RawAddress& btif_addr = btif_av_find_by_handle(p_scb->hndl);
++      if (!btif_addr.IsEmpty() && btif_addr != peer_address) {
++        //log::debug("btif_addr = {}, index={}!", btif_addr, index);
++        continue;
++      }
+       return index;
+     }
+   }
+@@ -1871,6 +1987,186 @@ uint16_t bta_avk_get_cover_art_psm() {
+   return 0x0000;
+ }
+ 
++
++
++void bta_av_rc_disc_done_all(tBTA_AV_DATA* /* p_data */) {
++  tBTA_AV_CB* p_cb = &bta_av_cb;
++  tBTA_AV_SCB* p_scb = NULL;
++  tBTA_AV_LCB* p_lcb;
++  uint8_t rc_handle = BTA_AV_RC_HANDLE_NONE;
++  tBTA_AV_FEAT peer_tg_features = 0;
++  tBTA_AV_FEAT peer_ct_features = 0;
++  uint16_t cover_art_psm = 0x0000;
++
++  //log::verbose("bta_av_rc_disc_done disc:x{:x}", p_cb->disc);
++  if (!p_cb->disc) {
++    return;
++  }
++
++  if ((p_cb->disc & BTA_AV_CHNL_MSK) == BTA_AV_CHNL_MSK) {
++    /* this is the rc handle/index to tBTA_AV_RCB */
++    rc_handle = p_cb->disc & (~BTA_AV_CHNL_MSK);
++    //log::error("WRONG MASK A2dp not connect");
++  } else {
++    /* Validate array index*/
++    if (((p_cb->disc & BTA_AV_HNDL_MSK) - 1) < BTA_AV_NUM_STRS) {
++      //log::verbose("wrong data bta_av_rc_disc_done disc:x{:x}", p_cb->disc);
++      p_scb = p_cb->p_scb[(p_cb->disc & BTA_AV_HNDL_MSK) - 1];
++    }
++    if (p_scb) {
++      rc_handle = p_scb->rc_handle;
++    } else {
++      p_cb->disc = 0;
++      return;
++    }
++  }
++
++  //log::verbose("rc_handle {}", rc_handle);
++  if (p_cb->sdp_a2dp_snk_handle) {
++    /* This is Sink + CT + TG(Abs Vol) */
++    peer_tg_features = bta_avk_check_peer_features(UUID_SERVCLASS_AV_REM_CTRL_TARGET);
++    //log::verbose("populating rem ctrl target features {}", peer_tg_features);
++    if (BTA_AV_FEAT_ADV_CTRL & bta_avk_check_peer_features(UUID_SERVCLASS_AV_REMOTE_CONTROL)) {
++      peer_tg_features |= (BTA_AV_FEAT_ADV_CTRL | BTA_AV_FEAT_RCCT);
++    }
++
++    if (peer_tg_features & BTA_AV_FEAT_COVER_ARTWORK) {
++      cover_art_psm = bta_avk_get_cover_art_psm();
++    }
++
++    //log::verbose("populating rem ctrl target bip psm 0x{:x}", cover_art_psm);
++  } else if (p_cb->sdp_a2dp_handle) {
++    /* check peer version and whether support CT and TG role */
++    peer_ct_features = bta_av_check_peer_features(UUID_SERVCLASS_AV_REMOTE_CONTROL);
++    if ((p_cb->features & BTA_AV_FEAT_ADV_CTRL) &&
++        ((peer_ct_features & BTA_AV_FEAT_ADV_CTRL) == 0)) {
++      /* if we support advance control and peer does not, check their support on
++       * TG role
++       * some implementation uses 1.3 on CT ans 1.4 on TG */
++      peer_ct_features |= bta_av_check_peer_features(UUID_SERVCLASS_AV_REM_CTRL_TARGET);
++    }
++
++    /* Change our features if the remote AVRCP version is 1.3 or less */
++    tSDP_DISC_REC* p_rec = nullptr;
++    p_rec = SDP_FindServiceInDb(
++            p_cb->p_disc_db, UUID_SERVCLASS_AV_REMOTE_CONTROL, p_rec);
++    if (p_rec != NULL && SDP_FindAttributeInRec(
++                                 p_rec, ATTR_ID_BT_PROFILE_DESC_LIST) != NULL) {
++      /* get profile version (if failure, version parameter is not updated) */
++      uint16_t peer_rc_version = 0xFFFF;  // Don't change the AVRCP version
++      if (!SDP_FindProfileVersionInRec(
++                  p_rec, UUID_SERVCLASS_AV_REMOTE_CONTROL, &peer_rc_version)) {
++        //log::warn("Unable to find SDP in record peer:{}", p_rec->remote_bd_addr);
++      }
++      if (peer_rc_version <= AVRC_REV_1_3) {
++        //log::verbose("Using AVRCP 1.3 Capabilities with remote device");
++        p_bta_av_cfg = &bta_av_cfg_compatibility;
++      }
++    }
++  }
++
++  p_cb->disc = 0;
++  osi_free_and_reset((void**)&p_cb->p_disc_db);
++  p_cb->rc_feature.peer_ct_features = peer_ct_features;
++  p_cb->rc_feature.peer_tg_features = peer_tg_features;
++  p_cb->rc_feature.rc_handle = rc_handle;
++  if (p_scb) {
++    p_cb->rc_feature.peer_addr = p_scb->PeerAddress();
++  }
++
++  //log::verbose("peer_tg_features 0x{:x}, peer_ct_features 0x{:x}, features 0x{:x}",
++  //             peer_tg_features, peer_ct_features, p_cb->features);
++
++  /* if we have no rc connection */
++  if (rc_handle == BTA_AV_RC_HANDLE_NONE) {
++    if (p_scb) {
++      /* if peer remote control service matches ours and USE_RC is true */
++      if (((p_cb->features & BTA_AV_FEAT_RCCT) && (peer_tg_features & BTA_AV_FEAT_RCTG)) ||
++          ((p_cb->features & BTA_AV_FEAT_RCTG) && (peer_ct_features & BTA_AV_FEAT_RCCT))) {
++        p_lcb = bta_av_find_lcb(p_scb->PeerAddress(), BTA_AV_LCB_FIND);
++        if (p_lcb) {
++          rc_handle = bta_av_rc_create(p_cb, AVCT_INT, (uint8_t)(p_scb->hdi + 1), p_lcb->lidx);
++          if (rc_handle != BTA_AV_RC_HANDLE_NONE) {
++            p_cb->rcb[rc_handle].peer_ct_features = peer_ct_features;
++            p_cb->rcb[rc_handle].peer_tg_features = peer_tg_features;
++            p_cb->rcb[rc_handle].peer_features = 0;
++            p_cb->rcb[rc_handle].cover_art_psm = cover_art_psm;
++          } else {
++            /* cannot create valid rc_handle for current device. report failure
++             */
++            //log::error("no link resources available");
++            p_scb->use_rc = false;
++            tBTA_AV bta_av_data = {
++                    .rc_open =
++                            {
++                                    .peer_addr = p_scb->PeerAddress(),
++                                    .status = BTA_AV_FAIL_RESOURCES,
++                            },
++            };
++            (*p_cb->p_cback)(BTA_AV_RC_OPEN_EVT, &bta_av_data);
++          }
++        } else {
++          //log::error("can not find LCB!!");
++        }
++      } else if (p_scb->use_rc) {
++        /* can not find AVRC on peer device. report failure */
++        p_scb->use_rc = false;
++        tBTA_AV bta_av_data = {
++                .rc_open =
++                        {
++                                .peer_ct_features = peer_ct_features,
++                                .peer_tg_features = peer_tg_features,
++                                .peer_addr = p_scb->PeerAddress(),
++                                .status = BTA_AV_FAIL_SDP,
++                        },
++        };
++        (*p_cb->p_cback)(BTA_AV_RC_OPEN_EVT, &bta_av_data);
++      }
++    }
++  } else {
++    p_cb->rcb[rc_handle].peer_ct_features = peer_ct_features;
++    p_cb->rcb[rc_handle].peer_tg_features = peer_tg_features;
++    p_cb->rcb[rc_handle].peer_features = 0;
++
++    RawAddress peer_addr = RawAddress::kEmpty;
++    if (p_scb == NULL) {
++      /*
++       * In case scb is not created by the time we are done with SDP
++       * we still need to send RC feature event. So we need to get BD
++       * from Message.  Note that lidx is 1 based not 0 based
++       */
++      if (p_cb->rcb[rc_handle].lidx > 0) {
++        peer_addr = p_cb->lcb[p_cb->rcb[rc_handle].lidx - 1].addr;
++      } else {
++        peer_addr = p_cb->lcb[p_cb->rcb[rc_handle].lidx].addr;
++      }
++    } else {
++      peer_addr = p_scb->PeerAddress();
++    }
++
++    tBTA_AV bta_av_feat = {.rc_feat = {
++                                   .rc_handle = rc_handle,
++                                   .peer_ct_features = peer_ct_features,
++                                   .peer_tg_features = peer_tg_features,
++                                   .peer_addr = peer_addr,
++                           }};
++    (*p_cb->p_cback)(BTA_AV_RC_FEAT_EVT, &bta_av_feat);
++
++    // Send PSM data
++    //log::verbose("Send PSM data. rc_psm = {:#x}", cover_art_psm);
++    p_cb->rcb[rc_handle].cover_art_psm = cover_art_psm;
++    tBTA_AV bta_av_psm = {
++            .rc_cover_art_psm =
++                    {
++                            .rc_handle = rc_handle,
++                            .cover_art_psm = cover_art_psm,
++                            .peer_addr = peer_addr,
++                    },
++    };
++    (*p_cb->p_cback)(BTA_AV_RC_PSM_EVT, &bta_av_psm);
++  }
++}
++
+ /*******************************************************************************
+  *
+  * Function         bta_av_rc_disc_done
+@@ -1889,6 +2185,11 @@ void bta_av_rc_disc_done(UNUSED_ATTR tBTA_AV_DATA* p_data) {
+   tBTA_AV_FEAT peer_features = 0; /* peer features mask */
+   uint16_t cover_art_psm = 0x0000;
+ 
++  if (btif_av_both_enable()) {
++    bta_av_rc_disc_done_all(p_data);
++    return;
++  }
++
+   APPL_TRACE_DEBUG("%s: bta_av_rc_disc_done disc:x%x", __func__, p_cb->disc);
+   if (!p_cb->disc) {
+     return;
+@@ -2078,6 +2379,15 @@ void bta_av_rc_closed(tBTA_AV_DATA* p_data) {
+     APPL_TRACE_DEBUG("%s: rcb[%d] rc_handle:%d, status=0x%x", __func__, i,
+                      p_rcb->handle, p_rcb->status);
+     if (p_rcb->handle == p_msg->handle) {
++      if (btif_av_src_sink_coexist_enabled() && p_rcb->shdl &&
++          (p_rcb->shdl - 1) < BTA_AV_NUM_STRS) {
++        p_scb = bta_av_cb.p_scb[p_rcb->shdl - 1];
++        if (p_scb && !(p_scb->PeerAddress() == p_msg->peer_addr)) {
++          //log::verbose("handle{} {} error p_scb or addr", i, p_scb->PeerAddress());
++          conn = true;
++          continue;
++        }
++      }
+       rc_close.rc_handle = i;
+       p_rcb->status &= ~BTA_AV_RC_CONN_MASK;
+       p_rcb->peer_features = 0;
+diff --git a/bta/av/bta_av_api.cc b/bta/av/bta_av_api.cc
+index 23362e4c3..2274ed9cb 100644
+--- a/bta/av/bta_av_api.cc
++++ b/bta/av/bta_av_api.cc
+@@ -29,6 +29,7 @@
+ #include "bt_target.h"  // Must be first to define build configuration
+ 
+ #include "bta/av/bta_av_int.h"
++#include "btif/include/btif_av.h"
+ #include "osi/include/allocator.h"
+ #include "osi/include/compat.h"
+ #include "osi/include/log.h"
+@@ -161,6 +162,18 @@ void BTA_AvOpen(const RawAddress& bd_addr, tBTA_AV_HNDL handle, bool use_rc,
+   p_buf->switch_res = BTA_AV_RS_NONE;
+   p_buf->uuid = uuid;
+ 
++  if (btif_av_src_sink_coexist_enabled()) {
++    if (p_buf->uuid == AVDT_TSEP_SRC) {
++      p_buf->uuid = UUID_SERVCLASS_AUDIO_SOURCE;
++      p_buf->incoming = TRUE;
++    } else if (p_buf->uuid == AVDT_TSEP_SNK) {
++      p_buf->uuid = UUID_SERVCLASS_AUDIO_SINK;
++      p_buf->incoming = TRUE;
++    } else {
++      p_buf->incoming = FALSE;
++    }
++  }
++
+   bta_sys_sendmsg(p_buf);
+ }
+ 
+@@ -612,3 +625,13 @@ void BTA_AvMetaCmd(uint8_t rc_handle, uint8_t label, tBTA_AV_CMD cmd_code,
+ 
+   bta_sys_sendmsg(p_buf);
+ }
++
++void BTA_AvSetPeerSep(const RawAddress& bdaddr, uint8_t sep) {
++  tBTA_AV_API_PEER_SEP* p_buf = (tBTA_AV_API_PEER_SEP*)osi_malloc(sizeof(tBTA_AV_API_PEER_SEP));
++
++  p_buf->hdr.event = BTA_AV_API_PEER_SEP_EVT;
++  p_buf->addr = bdaddr;
++  p_buf->sep = sep;
++
++  bta_sys_sendmsg(p_buf);
++}
+diff --git a/bta/av/bta_av_cfg.cc b/bta/av/bta_av_cfg.cc
+index d2a7d8aaa..21b2681af 100644
+--- a/bta/av/bta_av_cfg.cc
++++ b/bta/av/bta_av_cfg.cc
+@@ -92,16 +92,17 @@ const uint8_t bta_av_meta_caps_evt_ids[] = {
+   (sizeof(bta_av_meta_caps_evt_ids) / sizeof(bta_av_meta_caps_evt_ids[0]))
+ #endif /* BTA_AV_NUM_RC_EVT_IDS */
+ 
+-const uint8_t bta_avk_meta_caps_evt_ids[] = {
+-#if (AVRC_ADV_CTRL_INCLUDED == TRUE)
+-    AVRC_EVT_VOLUME_CHANGE,
+-#endif
+-};
+ 
+-#ifndef BTA_AVK_NUM_RC_EVT_IDS
+-#define BTA_AVK_NUM_RC_EVT_IDS \
+-  (sizeof(bta_avk_meta_caps_evt_ids) / sizeof(bta_avk_meta_caps_evt_ids[0]))
+-#endif /* BTA_AVK_NUM_RC_EVT_IDS */
++const uint8_t* get_bta_avk_meta_caps_evt_ids() {
++  if (avrcp_absolute_volume_is_enabled()) {
++    static const uint8_t bta_avk_meta_caps_evt_ids[] = {
++            AVRC_EVT_VOLUME_CHANGE,
++    };
++    return bta_avk_meta_caps_evt_ids;
++  } else {
++    return {};
++  }
++}
+ 
+ // These are the only events used with AVRCP1.3
+ const uint8_t bta_av_meta_caps_evt_ids_avrcp13[] = {
+@@ -136,23 +137,27 @@ extern const tBTA_AV_CFG bta_av_cfg = {
+ 
+ /* This configuration to be used when we are Sink + CT + TG( only for abs vol)
+  */
+-extern const tBTA_AV_CFG bta_avk_cfg = {
+-    AVRC_CO_METADATA,   /* AVRCP Company ID */
+-    BTA_AVK_RC_SUPF_CT, /* AVRCP controller categories */
+-    BTA_AVK_RC_SUPF_TG, /* AVRCP target categories */
+-    6,                  /* AVDTP audio channel max data queue size */
+-    false,              /* true, to accept AVRC 1.3 group nevigation command */
+-    2,                  /* company id count in p_meta_co_ids */
+-    BTA_AVK_NUM_RC_EVT_IDS,    /* event id count in p_meta_evt_ids */
+-    BTA_AV_RC_PASS_RSP_CODE,   /* the default response code for pass
+-                                  through commands */
+-    bta_av_meta_caps_co_ids,   /* the metadata Get Capabilities response
+-                                  for company id */
+-    bta_avk_meta_caps_evt_ids, /* the the metadata Get Capabilities
+-                                  response for event id */
+-    {0},                       /* Default AVRCP controller name */
+-    {0},                       /* Default AVRCP target name */
+-};
++const tBTA_AV_CFG* get_bta_avk_cfg() {
++  static const tBTA_AV_CFG bta_avk_cfg = {
++          AVRC_CO_METADATA,   /* AVRCP Company ID */
++          BTA_AVK_RC_SUPF_CT, /* AVRCP controller categories */
++          BTA_AVK_RC_SUPF_TG, /* AVRCP target categories */
++          6,                  /* AVDTP audio channel max data queue size */
++          false,              /* true, to accept AVRC 1.3 group nevigation command */
++          2,                  /* company id count in p_meta_co_ids */
++          (uint8_t)(avrcp_absolute_volume_is_enabled() ? 1
++                                                       : 0), /* event id count in p_meta_evt_ids */
++          BTA_AV_RC_PASS_RSP_CODE,                           /* the default response code for pass
++                                                                through commands */
++          bta_av_meta_caps_co_ids,         /* the metadata Get Capabilities response
++                                              for company id */
++          get_bta_avk_meta_caps_evt_ids(), /* the metadata Get Capabilities response
++                                              for event id */
++          {0},                             /* Default AVRCP controller name */
++          {0},                             /* Default AVRCP target name */
++  };
++  return &bta_avk_cfg;
++}
+ 
+ /* This configuration to be used when we are using AVRCP1.3 */
+ extern const tBTA_AV_CFG bta_av_cfg_compatibility = {
+diff --git a/bta/av/bta_av_int.h b/bta/av/bta_av_int.h
+index ff8bb6a1a..56c2285d6 100644
+--- a/bta/av/bta_av_int.h
++++ b/bta/av/bta_av_int.h
+@@ -110,6 +110,7 @@ enum {
+   BTA_AV_CONN_CHG_EVT,
+   BTA_AV_DEREG_COMP_EVT,
+   BTA_AV_AVDT_RPT_CONN_EVT,
++  BTA_AV_API_PEER_SEP_EVT,
+   BTA_AV_API_START_EVT, /* the following 2 events must be in the same order as
+                            the *AP_*EVT */
+   BTA_AV_API_STOP_EVT
+@@ -260,6 +261,7 @@ typedef struct {
+   bool use_rc;
+   tBTA_AV_RS_RES switch_res;
+   uint16_t uuid; /* uuid of initiator */
++  bool incoming; /* peer launch connection */
+ } tBTA_AV_API_OPEN;
+ 
+ /* data type for BTA_AV_API_STOP_EVT */
+@@ -421,6 +423,12 @@ enum : uint8_t {
+ };
+ typedef uint8_t tBTA_AV_ROLE;
+ 
++typedef struct {
++  BT_HDR_RIGID hdr;
++  RawAddress addr;
++  uint8_t sep;
++} tBTA_AV_API_PEER_SEP;
++
+ /* union of all event datatypes */
+ union tBTA_AV_DATA {
+   BT_HDR_RIGID hdr;
+@@ -443,6 +451,7 @@ union tBTA_AV_DATA {
+   tBTA_AV_SDP_RES sdp_res;
+   tBTA_AV_API_META_RSP api_meta_rsp;
+   tBTA_AV_API_STATUS_RSP api_status_rsp;
++  tBTA_AV_API_PEER_SEP peer_sep;
+ };
+ 
+ typedef union {
+@@ -595,6 +604,8 @@ typedef struct {
+   uint8_t lidx;               /* (index+1) to LCB */
+   tBTA_AV_FEAT peer_features; /* peer features mask */
+   uint16_t cover_art_psm;     /* BIP PSM for cover art feature */
++  tBTA_AV_FEAT peer_ct_features;
++  tBTA_AV_FEAT peer_tg_features;
+ } tBTA_AV_RCB;
+ #define BTA_AV_NUM_RCB (BTA_AV_NUM_STRS + 2)
+ 
+@@ -637,7 +648,12 @@ typedef struct {
+   bool sco_occupied; /* true if SCO is being used or call is in progress */
+   uint16_t offload_start_pending_hndl;
+   uint16_t offload_started_hndl;
+-} tBTA_AV_CB;
++  /* Set to true if the new offload start vendor command
++   * was used to start the stream on the controller. */
++  bool offload_start_v2;
++  tBTA_AV_FEAT sink_features; /* sink features */
++  uint8_t reg_role;           /* bit0-src, bit1-sink */
++  tBTA_AV_RC_FEAT rc_feature; /* save peer rc feature */} tBTA_AV_CB;
+ 
+ // total attempts are half seconds
+ constexpr uint32_t kEnablingAttemptsIntervalMs = 100;
+@@ -673,7 +689,7 @@ extern tBTA_AV_CB bta_av_cb;
+ 
+ /* config struct */
+ extern const tBTA_AV_CFG* p_bta_av_cfg;
+-extern const tBTA_AV_CFG bta_avk_cfg;
++const tBTA_AV_CFG* get_bta_avk_cfg();
+ extern const tBTA_AV_CFG bta_av_cfg;
+ extern const tBTA_AV_CFG bta_av_cfg_compatibility;
+ 
+@@ -805,5 +821,7 @@ extern void bta_av_offload_req(tBTA_AV_SCB* p_scb, tBTA_AV_DATA* p_data);
+ extern void bta_av_offload_rsp(tBTA_AV_SCB* p_scb, tBTA_AV_DATA* p_data);
+ extern void bta_av_vendor_offload_stop(void);
+ extern void bta_av_st_rc_timer(tBTA_AV_SCB* p_scb, tBTA_AV_DATA* p_data);
++void bta_av_api_set_peer_sep(tBTA_AV_DATA* p_data);
++
+ 
+ #endif /* BTA_AV_INT_H */
+diff --git a/bta/av/bta_av_main.cc b/bta/av/bta_av_main.cc
+index 223bd3c32..290d4e558 100644
+--- a/bta/av/bta_av_main.cc
++++ b/bta/av/bta_av_main.cc
+@@ -32,6 +32,7 @@
+ #include "bta/include/bta_ar_api.h"
+ #include "bta/include/utl.h"
+ #include "btif/avrcp/avrcp_service.h"
++#include "btif/include/btif_av.h"
+ #include "btif/include/btif_av_co.h"
+ #include "btif/include/btif_config.h"
+ #include "main/shim/dumpsys.h"
+@@ -122,6 +123,24 @@ static const char* bta_av_st_code(uint8_t state);
+  *
+  ******************************************************************************/
+ static void bta_av_api_enable(tBTA_AV_DATA* p_data) {
++  if (btif_av_src_sink_coexist_enabled() && bta_av_cb.features != 0) {
++    tBTA_AV_ENABLE enable;
++    tBTA_AV bta_av_data;
++    bta_av_cb.sink_features = p_data->api_enable.features;
++
++    enable.features = p_data->api_enable.features;
++    bta_av_data.enable = enable;
++    (*bta_av_cb.p_cback)(BTA_AV_ENABLE_EVT, &bta_av_data);
++
++    /* if this is source feature, then exchange them */
++    if (p_data->api_enable.features & BTA_AV_FEAT_SRC) {
++      tBTA_AV_FEAT tmp_feature = bta_av_cb.features;
++      bta_av_cb.features = bta_av_cb.sink_features;
++      bta_av_cb.sink_features = tmp_feature;
++    }
++    return;
++  }
++
+   if (bta_av_cb.disabling) {
+     APPL_TRACE_WARNING(
+         "%s: previous (reg_audio=%#x) is still disabling (attempts=%d)",
+@@ -203,6 +222,7 @@ tBTA_AV_SCB* bta_av_addr_to_scb(const RawAddress& bd_addr) {
+   return p_scb;
+ }
+ 
++extern const RawAddress& btif_av_find_by_handle(tBTA_AV_HNDL bta_handle);
+ int BTA_AvObtainPeerChannelIndex(const RawAddress& peer_address) {
+   // Find the entry for the peer (if exists)
+   tBTA_AV_SCB* p_scb = bta_av_addr_to_scb(peer_address);
+@@ -217,6 +237,11 @@ int BTA_AvObtainPeerChannelIndex(const RawAddress& peer_address) {
+       continue;
+     }
+     if (p_scb->PeerAddress().IsEmpty()) {
++      const RawAddress& btif_addr = btif_av_find_by_handle(p_scb->hndl);
++      if (!btif_addr.IsEmpty() && btif_addr != peer_address) {
++        //log::verbose("btif_addr = {}, index={}!", btif_addr.ToString(), index);
++        continue;
++      }
+       return p_scb->hdi;
+     }
+   }
+@@ -280,6 +305,23 @@ static tBTA_AV_SCB* bta_av_alloc_scb(tBTA_AV_CHNL chnl) {
+   return nullptr;
+ }
+ 
++static tBTA_AV_SCB* bta_av_find_scb(tBTA_AV_CHNL chnl, uint8_t app_id) {
++  if (chnl != BTA_AV_CHNL_AUDIO) {
++    //log::error("bad channel: {}", chnl);
++    return nullptr;
++  }
++
++  for (int xx = 0; xx < BTA_AV_NUM_STRS; xx++) {
++    if ((bta_av_cb.p_scb[xx] != nullptr) && (bta_av_cb.p_scb[xx]->chnl == chnl) &&
++        (bta_av_cb.p_scb[xx]->app_id == app_id)) {
++      //log::verbose("found at: {}", xx);
++      return bta_av_cb.p_scb[xx];
++    }
++  }
++
++  return nullptr;
++}
++
+ void bta_av_free_scb(tBTA_AV_SCB* p_scb) {
+   if (p_scb == nullptr) return;
+   uint8_t scb_index = p_scb->hdi;
+@@ -394,6 +436,7 @@ static void bta_av_api_register(tBTA_AV_DATA* p_data) {
+   AvdtpStreamConfig avdtp_stream_config;
+   char* p_service_name;
+   tBTA_UTL_COD cod;
++  uint8_t local_role = 0;
+ 
+   if (bta_av_cb.disabling || (bta_av_cb.features == 0)) {
+     APPL_TRACE_WARNING(
+@@ -410,36 +453,43 @@ static void bta_av_api_register(tBTA_AV_DATA* p_data) {
+   }
+ 
+   avdtp_stream_config.Reset();
++  if (btif_av_src_sink_coexist_enabled()) {
++    local_role = (p_data->api_reg.service_uuid == UUID_SERVCLASS_AUDIO_SINK) ? AVDT_TSEP_SNK
++                                                                             : AVDT_TSEP_SRC;
++  }
+ 
+   registr.status = BTA_AV_FAIL_RESOURCES;
+   registr.app_id = p_data->api_reg.app_id;
+   registr.chnl = (tBTA_AV_CHNL)p_data->hdr.layer_specific;
+ 
+-  char avrcp_version[PROPERTY_VALUE_MAX] = {0};
+-  osi_property_get(AVRCP_VERSION_PROPERTY, avrcp_version,
+-                   AVRCP_DEFAULT_VERSION);
+-  LOG_INFO("%s: AVRCP version used for sdp: \"%s\"", __func__, avrcp_version);
+-
++  const uint16_t avrcp_version = AVRC_GetProfileVersion();
++  //log::info("AVRCP version used for sdp: 0x{:x}", avrcp_version);
+   uint16_t profile_initialized = p_data->api_reg.service_uuid;
+   if (profile_initialized == UUID_SERVCLASS_AUDIO_SINK) {
+-    p_bta_av_cfg = &bta_avk_cfg;
++    p_bta_av_cfg = get_bta_avk_cfg();
+   } else if (profile_initialized == UUID_SERVCLASS_AUDIO_SOURCE) {
+     p_bta_av_cfg = &bta_av_cfg;
+ 
+-    if (!strncmp(AVRCP_1_3_STRING, avrcp_version, sizeof(AVRCP_1_3_STRING))) {
+-      LOG_INFO("%s: AVRCP 1.3 capabilites used", __func__);
++    if (avrcp_version == AVRC_REV_1_3) {
++      //log::info("AVRCP 1.3 capabilites used");
+       p_bta_av_cfg = &bta_av_cfg_compatibility;
+     }
+   }
+ 
+-  APPL_TRACE_DEBUG("%s: profile: 0x%x", __func__, profile_initialized);
++  //log::verbose("profile: 0x{:x}", profile_initialized);
+   if (p_bta_av_cfg == NULL) {
+-    APPL_TRACE_ERROR("%s: AV configuration is null!", __func__);
++    //log::error("AV configuration is null!");
+     return;
+   }
+ 
+   do {
+-    p_scb = bta_av_alloc_scb(registr.chnl);
++    p_scb = nullptr;
++    if (btif_av_src_sink_coexist_enabled()) {
++      p_scb = bta_av_find_scb(registr.chnl, registr.app_id);
++    }
++    if (p_scb == nullptr) {
++      p_scb = bta_av_alloc_scb(registr.chnl);
++    }
+     if (p_scb == NULL) {
+       APPL_TRACE_ERROR("%s: failed to alloc SCB", __func__);
+       break;
+@@ -451,7 +501,8 @@ static void bta_av_api_register(tBTA_AV_DATA* p_data) {
+     /* initialize the stream control block */
+     registr.status = BTA_AV_SUCCESS;
+ 
+-    if (bta_av_cb.reg_audio == 0) {
++    if ((btif_av_src_sink_coexist_enabled() && !(bta_av_cb.reg_role & (1 << local_role))) ||
++        (!btif_av_src_sink_coexist_enabled() && bta_av_cb.reg_audio == 0)) {
+       /* the first channel registered. register to AVDTP */
+       reg.ctrl_mtu = 672;
+       reg.ret_tout = BTA_AV_RET_TOUT;
+@@ -467,42 +518,49 @@ static void bta_av_api_register(tBTA_AV_DATA* p_data) {
+          */
+         bta_ar_reg_avct();
+ 
+-        /* For the Audio Sink role we support additional TG to support
+-         * absolute volume.
+-         */
+-        if (is_new_avrcp_enabled()) {
+-          APPL_TRACE_DEBUG("%s: newavrcp is the owner of the AVRCP Target SDP "
+-              "record. Don't create the SDP record", __func__);
++        // HARDCODED avrcp_sdp_records
++
++        if (true) {
++          // Add target record for
++          // a) A2DP sink profile. or
++          // b) A2DP source profile only if new avrcp service is disabled.
++          if (profile_initialized == UUID_SERVCLASS_AUDIO_SINK ||
++              (profile_initialized == UUID_SERVCLASS_AUDIO_SOURCE && !is_new_avrcp_enabled())) {
++            bta_ar_reg_avrc(UUID_SERVCLASS_AV_REM_CTRL_TARGET, "AV Remote Control Target", "",
++                            p_bta_av_cfg->avrc_tg_cat, (bta_av_cb.features & BTA_AV_FEAT_BROWSE),
++                            avrcp_version);
++          }
+         } else {
+-          APPL_TRACE_DEBUG("%s: newavrcp is not enabled. Create SDP record",
+-              __func__);
+-
+-          uint16_t profile_version = AVRC_REV_1_0;
+-          if (!strncmp(AVRCP_1_6_STRING, avrcp_version,
+-                      sizeof(AVRCP_1_6_STRING))) {
+-            profile_version = AVRC_REV_1_6;
+-          } else if (!strncmp(AVRCP_1_5_STRING, avrcp_version,
+-                              sizeof(AVRCP_1_5_STRING))) {
+-            profile_version = AVRC_REV_1_5;
+-          } else if (!strncmp(AVRCP_1_3_STRING, avrcp_version,
+-                              sizeof(AVRCP_1_3_STRING))) {
+-            profile_version = AVRC_REV_1_3;
++          /* For the Audio Sink role we support additional TG to support
++           * absolute volume.
++           */
++          if (is_new_avrcp_enabled()) {
++            //log::verbose(
++            //        "newavrcp is the owner of the AVRCP Target SDP record. Don't "
++            //        "create the SDP record");
+           } else {
+-            profile_version = AVRC_REV_1_4;
++            //log::verbose("newavrcp is not enabled. Create SDP record");
++
++            if (btif_av_src_sink_coexist_enabled()) {
++              bta_ar_reg_avrc_for_src_sink_coexist(
++                      UUID_SERVCLASS_AV_REM_CTRL_TARGET, "AV Remote Control Target", NULL,
++                      p_bta_av_cfg->avrc_tg_cat, static_cast<tBTA_SYS_ID>(BTA_ID_AV + local_role),
++                      (bta_av_cb.features & BTA_AV_FEAT_BROWSE), avrcp_version);
++            } else {
++              bta_ar_reg_avrc(UUID_SERVCLASS_AV_REM_CTRL_TARGET, "AV Remote Control Target", NULL,
++                              p_bta_av_cfg->avrc_tg_cat, (bta_av_cb.features & BTA_AV_FEAT_BROWSE),
++                              avrcp_version);
++            }
+           }
+-
+-          bta_ar_reg_avrc(
+-              UUID_SERVCLASS_AV_REM_CTRL_TARGET, "AV Remote Control Target", NULL,
+-              p_bta_av_cfg->avrc_tg_cat,
+-              (bta_av_cb.features & BTA_AV_FEAT_BROWSE), profile_version);
+         }
+       }
+ 
+       /* Set the Capturing service class bit */
+-      if (profile_initialized == UUID_SERVCLASS_AUDIO_SOURCE)
++      if (profile_initialized == UUID_SERVCLASS_AUDIO_SOURCE) {
+         cod.service = BTM_COD_SERVICE_CAPTURING;
+-      else if (profile_initialized == UUID_SERVCLASS_AUDIO_SINK)
++      } else if (profile_initialized == UUID_SERVCLASS_AUDIO_SINK) {
+         cod.service = BTM_COD_SERVICE_RENDERING;
++      }
+       utl_set_device_class(&cod, BTA_UTL_SET_COD_SERVICE_CLASS);
+     } /* if 1st channel */
+ 
+@@ -554,9 +612,14 @@ static void bta_av_api_register(tBTA_AV_DATA* p_data) {
+       codec_index_max = BTAV_A2DP_CODEC_INDEX_SINK_MAX;
+     }
+ 
+-    /* Initialize handles to zero */
+-    for (int xx = 0; xx < BTAV_A2DP_CODEC_INDEX_MAX; xx++) {
+-      p_scb->seps[xx].av_handle = 0;
++    if (btif_av_src_sink_coexist_enabled()) {
++      for (int xx = codec_index_min; xx < codec_index_max; xx++) {
++        p_scb->seps[xx].av_handle = 0;
++      }
++    } else {
++      for (int xx = 0; xx < BTAV_A2DP_CODEC_INDEX_MAX; xx++) {
++        p_scb->seps[xx].av_handle = 0;
++      }
+     }
+ 
+     /* keep the configuration in the stream control block */
+@@ -591,27 +654,26 @@ static void bta_av_api_register(tBTA_AV_DATA* p_data) {
+         p_scb->seps[codec_index].p_app_sink_data_cback = NULL;
+       }
+     }
+-
+-    if (!bta_av_cb.reg_audio) {
++   if ((btif_av_src_sink_coexist_enabled() && !(bta_av_cb.reg_role & (1 << local_role))) ||
++        (!btif_av_src_sink_coexist_enabled() && !bta_av_cb.reg_audio)) {
+       bta_av_cb.sdp_a2dp_handle = 0;
+       bta_av_cb.sdp_a2dp_snk_handle = 0;
+       if (profile_initialized == UUID_SERVCLASS_AUDIO_SOURCE) {
+         /* create the SDP records on the 1st audio channel */
+         bta_av_cb.sdp_a2dp_handle = SDP_CreateRecord();
+-        A2DP_AddRecord(UUID_SERVCLASS_AUDIO_SOURCE, p_service_name, NULL,
+-                       A2DP_SUPF_PLAYER, bta_av_cb.sdp_a2dp_handle);
++        A2DP_AddRecord(UUID_SERVCLASS_AUDIO_SOURCE, p_service_name, NULL, A2DP_SUPF_PLAYER,
++                       bta_av_cb.sdp_a2dp_handle);
+         bta_sys_add_uuid(UUID_SERVCLASS_AUDIO_SOURCE);
+       } else if (profile_initialized == UUID_SERVCLASS_AUDIO_SINK) {
+-#if (BTA_AV_SINK_INCLUDED == TRUE)
+         bta_av_cb.sdp_a2dp_snk_handle = SDP_CreateRecord();
+-        A2DP_AddRecord(UUID_SERVCLASS_AUDIO_SINK, p_service_name, NULL,
+-                       A2DP_SUPF_PLAYER, bta_av_cb.sdp_a2dp_snk_handle);
++        A2DP_AddRecord(UUID_SERVCLASS_AUDIO_SINK, p_service_name, NULL, A2DP_SUPF_PLAYER,
++                       bta_av_cb.sdp_a2dp_snk_handle);
+         bta_sys_add_uuid(UUID_SERVCLASS_AUDIO_SINK);
+-#endif
+       }
+       /* start listening when A2DP is registered */
+-      if (bta_av_cb.features & BTA_AV_FEAT_RCTG)
++      if (bta_av_cb.features & BTA_AV_FEAT_RCTG) {
+         bta_av_rc_create(&bta_av_cb, AVCT_ACP, 0, BTA_AV_NUM_LINKS + 1);
++      }
+ 
+       /* if the AV and AVK are both supported, it cannot support the CT role
+        */
+@@ -621,23 +683,56 @@ static void bta_av_api_register(tBTA_AV_DATA* p_data) {
+           bta_ar_reg_avct();
+           bta_av_rc_create(&bta_av_cb, AVCT_ACP, 0, BTA_AV_NUM_LINKS + 1);
+         }
+-        /* create an SDP record as AVRC CT. We create 1.3 for SOURCE
+-         * because we rely on feature bits being scanned by external
+-         * devices more than the profile version itself.
+-         *
+-         * We create 1.4 for SINK since we support browsing.
+-         */
+-        if (profile_initialized == UUID_SERVCLASS_AUDIO_SOURCE &&
+-            !is_new_avrcp_enabled()) {
+-          bta_ar_reg_avrc(UUID_SERVCLASS_AV_REMOTE_CONTROL, NULL, NULL,
+-                          p_bta_av_cfg->avrc_ct_cat,
+-                          (bta_av_cb.features & BTA_AV_FEAT_BROWSE),
+-                          AVRC_REV_1_3);
+-        } else if (profile_initialized == UUID_SERVCLASS_AUDIO_SINK) {
+-          bta_ar_reg_avrc(UUID_SERVCLASS_AV_REMOTE_CONTROL, NULL, NULL,
+-                          p_bta_av_cfg->avrc_ct_cat,
+-                          (bta_av_cb.features & BTA_AV_FEAT_BROWSE),
+-                          AVRC_REV_1_6);
++        if (true) {
++          // Add control record for sink profile.
++          // Also adds control record for source profile when new avrcp service is not enabled.
++          if (profile_initialized == UUID_SERVCLASS_AUDIO_SINK ||
++              (profile_initialized == UUID_SERVCLASS_AUDIO_SOURCE && !is_new_avrcp_enabled())) {
++            uint16_t control_version = AVRC_GetControlProfileVersion();
++            /* Create an SDP record as AVRC CT. We create 1.3 for SOURCE
++             * because we rely on feature bits being scanned by external
++             * devices more than the profile version itself.
++             */
++            if (profile_initialized == UUID_SERVCLASS_AUDIO_SOURCE && !is_new_avrcp_enabled()) {
++              control_version = AVRC_REV_1_3;
++            }
++            if (!btif_av_src_sink_coexist_enabled() &&
++                profile_initialized == UUID_SERVCLASS_AUDIO_SINK) {
++              control_version = AVRC_REV_1_6;
++            }
++            bta_ar_reg_avrc(UUID_SERVCLASS_AV_REMOTE_CONTROL, "AV Remote Control", "",
++                            p_bta_av_cfg->avrc_ct_cat, (bta_av_cb.features & BTA_AV_FEAT_BROWSE),
++                            control_version);
++          }
++        } else {
++          /* create an SDP record as AVRC CT. We create 1.3 for SOURCE
++           * because we rely on feature bits being scanned by external
++           * devices more than the profile version itself.
++           *
++           * We create 1.4 for SINK since we support browsing.
++           */
++          if (btif_av_src_sink_coexist_enabled()) {
++            if (profile_initialized == UUID_SERVCLASS_AUDIO_SOURCE) {
++              bta_ar_reg_avrc_for_src_sink_coexist(
++                      UUID_SERVCLASS_AV_REMOTE_CONTROL, NULL, NULL, p_bta_av_cfg->avrc_ct_cat,
++                      BTA_ID_AV, (bta_av_cb.features & BTA_AV_FEAT_BROWSE), AVRC_REV_1_5);
++            } else if (profile_initialized == UUID_SERVCLASS_AUDIO_SINK) {
++              bta_ar_reg_avrc_for_src_sink_coexist(UUID_SERVCLASS_AV_REMOTE_CONTROL, NULL, NULL,
++                                                   p_bta_av_cfg->avrc_ct_cat, BTA_ID_AVK,
++                                                   (bta_av_cb.features & BTA_AV_FEAT_BROWSE),
++                                                   AVRC_GetControlProfileVersion());
++            }
++          } else {
++            if (profile_initialized == UUID_SERVCLASS_AUDIO_SOURCE && !is_new_avrcp_enabled()) {
++              bta_ar_reg_avrc(UUID_SERVCLASS_AV_REMOTE_CONTROL, NULL, NULL,
++                              p_bta_av_cfg->avrc_ct_cat, (bta_av_cb.features & BTA_AV_FEAT_BROWSE),
++                              AVRC_REV_1_3);
++            } else if (profile_initialized == UUID_SERVCLASS_AUDIO_SINK) {
++              bta_ar_reg_avrc(UUID_SERVCLASS_AV_REMOTE_CONTROL, NULL, NULL,
++                              p_bta_av_cfg->avrc_ct_cat, (bta_av_cb.features & BTA_AV_FEAT_BROWSE),
++                              AVRC_REV_1_6);
++            }
++          }
+         }
+       }
+     }
+@@ -645,6 +740,24 @@ static void bta_av_api_register(tBTA_AV_DATA* p_data) {
+     APPL_TRACE_DEBUG("%s: reg_audio: 0x%x", __func__, bta_av_cb.reg_audio);
+   } while (0);
+ 
++  if (btif_av_src_sink_coexist_enabled()) {
++    bta_av_cb.reg_role |= (1 << local_role);
++    registr.peer_sep =
++            (profile_initialized == UUID_SERVCLASS_AUDIO_SOURCE) ? AVDT_TSEP_SNK : AVDT_TSEP_SRC;
++
++    /* there are too much check depend on it's only source */
++    if ((profile_initialized == UUID_SERVCLASS_AUDIO_SINK) &&
++        (bta_av_cb.reg_role & (1 << AVDT_TSEP_SRC))) {
++      p_bta_av_cfg = &bta_av_cfg;
++
++      if (avrcp_version == AVRC_REV_1_3) {  // ver if need
++        //log::verbose("AVRCP 1.3 capabilites used");
++        p_bta_av_cfg = &bta_av_cfg_compatibility;
++      }
++    }
++  }
++
++
+   /* call callback with register event */
+   tBTA_AV bta_av_data;
+   bta_av_data.registr = registr;
+@@ -691,7 +804,7 @@ static void bta_av_ci_data(tBTA_AV_DATA* p_data) {
+   for (i = 0; i < BTA_AV_NUM_STRS; i++) {
+     p_scb = bta_av_cb.p_scb[i];
+ 
+-    if (p_scb && p_scb->chnl == chnl) {
++    if (p_scb && p_scb->chnl == chnl && p_scb->uuid_int == UUID_SERVCLASS_AUDIO_SOURCE) {
+       bta_av_ssm_execute(p_scb, BTA_AV_SRC_DATA_READY_EVT, p_data);
+     }
+   }
+@@ -1133,6 +1246,9 @@ static void bta_av_non_state_machine_event(uint16_t event,
+     case BTA_AV_API_STOP_EVT:
+       bta_av_api_to_ssm(p_data);
+       break;
++    case BTA_AV_API_PEER_SEP_EVT:
++      bta_av_api_set_peer_sep(p_data);
++      break;
+   }
+ }
+ 
+diff --git a/bta/include/bta_ar_api.h b/bta/include/bta_ar_api.h
+index 6b57096e8..0a16fd1c2 100644
+--- a/bta/include/bta_ar_api.h
++++ b/bta/include/bta_ar_api.h
+@@ -133,4 +133,9 @@ extern void bta_ar_reg_avrc(uint16_t service_uuid, const char* p_service_name,
+  *****************************************************************************/
+ extern void bta_ar_dereg_avrc(uint16_t service_uuid);
+ 
++extern void bta_ar_reg_avrc_for_src_sink_coexist(uint16_t service_uuid, const char* service_name,
++                                                 const char* provider_name, uint16_t categories,
++                                                 tBTA_SYS_ID sys_id, bool browse_supported,
++                                                 uint16_t profile_version);
++
+ #endif /* BTA_AR_API_H */
+diff --git a/bta/include/bta_av_api.h b/bta/include/bta_av_api.h
+index 4591bbaef..55d129fae 100644
+--- a/bta/include/bta_av_api.h
++++ b/bta/include/bta_av_api.h
+@@ -69,6 +69,9 @@ typedef uint8_t tBTA_AV_STATUS;
+ #define BTA_AV_FEAT_COVER_ARTWORK 0x1000 /* use cover art feature */
+ #define BTA_AV_FEAT_APP_SETTING 0x2000 /* Player app setting support */
+ 
++/* it indicates the feature is for source */
++#define BTA_AV_FEAT_SRC 0x4000
++
+ /* Internal features */
+ #define BTA_AV_FEAT_NO_SCO_SSPD \
+   0x8000 /* Do not suspend av streaming as to AG events(SCO or Call) */
+@@ -163,6 +166,7 @@ typedef struct {
+   tBTA_AV_HNDL hndl; /* Handle associated with the stream. */
+   uint8_t app_id;    /* ID associated with call to BTA_AvRegister() */
+   tBTA_AV_STATUS status;
++  uint8_t peer_sep; /* peer sep type */
+ } tBTA_AV_REGISTER;
+ 
+ /* data associated with BTA_AV_OPEN_EVT */
+@@ -232,6 +236,8 @@ typedef struct {
+   uint8_t rc_handle;
+   uint16_t cover_art_psm;
+   tBTA_AV_FEAT peer_features;
++  tBTA_AV_FEAT peer_ct_features;
++  tBTA_AV_FEAT peer_tg_features;
+   RawAddress peer_addr;
+   tBTA_AV_STATUS status;
+ } tBTA_AV_RC_OPEN;
+@@ -259,6 +265,8 @@ typedef struct {
+ typedef struct {
+   uint8_t rc_handle;
+   tBTA_AV_FEAT peer_features;
++  tBTA_AV_FEAT peer_ct_features;
++  tBTA_AV_FEAT peer_tg_features;
+   RawAddress peer_addr;
+ } tBTA_AV_RC_FEAT;
+ 
+@@ -715,4 +723,6 @@ int BTA_AvObtainPeerChannelIndex(const RawAddress& peer_address);
+  */
+ void bta_debug_av_dump(int fd);
+ 
++void BTA_AvSetPeerSep(const RawAddress& bdaddr, uint8_t sep);
++
+ #endif /* BTA_AV_API_H */
+diff --git a/bta/sys/bta_sys.h b/bta/sys/bta_sys.h
+index fa3c03aee..815dfd5ec 100644
+--- a/bta/sys/bta_sys.h
++++ b/bta/sys/bta_sys.h
+@@ -78,6 +78,7 @@ inline const T* Specialize(U* u) {
+ #define BTA_ID_ACC 16           /* Advanced Camera Client */
+ #define BTA_ID_SC 17            /* SIM Card Access server */
+ #define BTA_ID_AV 18            /* Advanced audio/video */
++#define BTA_ID_AVK 19           /* Audio/video - sink */
+ #define BTA_ID_HD 20            /* HID Device */
+ #define BTA_ID_CG 21            /* Cordless Gateway */
+ #define BTA_ID_BP 22            /* Basic Printing Client */
+diff --git a/bta/sys/bta_sys_main.cc b/bta/sys/bta_sys_main.cc
+index 944860661..bb03117df 100644
+--- a/bta/sys/bta_sys_main.cc
++++ b/bta/sys/bta_sys_main.cc
+@@ -45,8 +45,8 @@ tBTA_SYS_CB bta_sys_cb;
+ 
+ /* trace level */
+ /* TODO Hard-coded trace levels -  Needs to be configurable */
+-uint8_t appl_trace_level = APPL_INITIAL_TRACE_LEVEL;
+-uint8_t btif_trace_level = BT_TRACE_LEVEL_WARNING;
++uint8_t appl_trace_level = 6;
++uint8_t btif_trace_level = 6;
+ 
+ /*******************************************************************************
+  *
+diff --git a/btif/avrcp/avrcp_service.cc b/btif/avrcp/avrcp_service.cc
+index 9a4af3651..7c634c88d 100644
+--- a/btif/avrcp/avrcp_service.cc
++++ b/btif/avrcp/avrcp_service.cc
+@@ -99,7 +99,7 @@ class AvrcpInterfaceImpl : public AvrcpInterface {
+ 
+   uint16_t MsgReq(uint8_t handle, uint8_t label, uint8_t ctype,
+                   BT_HDR* p_pkt) override {
+-    return AVRC_MsgReq(handle, label, ctype, p_pkt);
++    return AVRC_MsgReq(handle, label, ctype, p_pkt, true);
+   }
+ } avrcp_interface_;
+ 
+diff --git a/btif/co/bta_av_co.cc b/btif/co/bta_av_co.cc
+index 463612011..a93e30a15 100644
+--- a/btif/co/bta_av_co.cc
++++ b/btif/co/bta_av_co.cc
+@@ -30,6 +30,7 @@
+ 
+ #include "bta/include/bta_av_api.h"
+ #include "bta/include/bta_av_ci.h"
++#include "bta/av/bta_av_int.h"
+ #include "btif/include/btif_a2dp_source.h"
+ #include "btif/include/btif_av.h"
+ #include "include/hardware/bt_av.h"
+@@ -803,13 +804,30 @@ A2dpCodecConfig* BtaAvCo::GetPeerCurrentCodec(const RawAddress& peer_address) {
+ }
+ 
+ BtaAvCoPeer* BtaAvCo::FindPeer(const RawAddress& peer_address) {
++  BtaAvCoPeer* first_match = nullptr;
+   for (size_t i = 0; i < BTA_AV_CO_NUM_ELEMENTS(peers_); i++) {
+     BtaAvCoPeer* p_peer = &peers_[i];
+     if (p_peer->addr == peer_address) {
+-      return p_peer;
++      LOG(INFO) << __func__ << ": candidate peer index=" << i
++                << " num_rx_sinks=" << +p_peer->num_rx_sinks
++                << " num_rx_sources=" << +p_peer->num_rx_sources;
++      if (p_peer->num_rx_sinks > 0) {
++        LOG(INFO) << __func__ << ": preferring peer index=" << i
++                  << " (has rx sinks)";
++        return p_peer;
++      }
++      if (first_match == nullptr) {
++        first_match = p_peer;
++      }
+     }
+   }
+-  return nullptr;
++  if (first_match != nullptr) {
++    LOG(INFO) << __func__ << ": falling back to first match"
++              << " num_rx_sinks=" << +first_match->num_rx_sinks;
++  } else {
++    LOG(INFO) << __func__ << ": no peer found for address " << peer_address;
++  }
++  return first_match;
+ }
+ 
+ BtaAvCoPeer* BtaAvCo::FindPeer(tBTA_AV_HNDL bta_av_handle) {
+@@ -972,7 +990,7 @@ tA2DP_STATUS BtaAvCo::ProcessSourceGetConfig(
+       return A2DP_FAIL;
+     }
+   } else {
+-    if (btif_av_peer_prefers_mandatory_codec(p_peer->addr)) {
++    if (btif_av_peer_prefers_mandatory_codec(p_peer->addr, A2dpType::kSource)) {
+       // Apply user preferred codec directly before first codec selected.
+       p_sink = FindPeerSink(p_peer, BTAV_A2DP_CODEC_INDEX_SOURCE_SBC);
+       if (p_sink != nullptr) {
+@@ -1399,7 +1417,7 @@ void BtaAvCo::ProcessAudioDelay(tBTA_AV_HNDL bta_av_handle,
+   APPL_TRACE_DEBUG("%s: peer %s bta_av_handle: 0x%x delay:0x%x", __func__,
+                    peer_address.ToString().c_str(), bta_av_handle, delay);
+ 
+-  btif_av_set_audio_delay(peer_address, delay);
++  btif_av_set_audio_delay(peer_address, delay, A2dpType::kSource);
+ }
+ 
+ void BtaAvCo::UpdateMtu(tBTA_AV_HNDL bta_av_handle,
+@@ -1459,9 +1477,9 @@ void BtaAvCo::GetPeerEncoderParameters(
+     if (p_peer->mtu < min_mtu) min_mtu = p_peer->mtu;
+   }
+   p_peer_params->peer_mtu = min_mtu;
+-  p_peer_params->is_peer_edr = btif_av_is_peer_edr(peer_address);
++  p_peer_params->is_peer_edr = btif_av_is_peer_edr(peer_address, A2dpType::kSource);
+   p_peer_params->peer_supports_3mbps =
+-      btif_av_peer_supports_3mbps(peer_address);
++      btif_av_peer_supports_3mbps(peer_address, A2dpType::kSource);
+   APPL_TRACE_DEBUG(
+       "%s: peer_address=%s peer_mtu=%d is_peer_edr=%s peer_supports_3mbps=%s",
+       __func__, peer_address.ToString().c_str(), p_peer_params->peer_mtu,
+@@ -2096,26 +2114,34 @@ tA2DP_STATUS bta_av_co_audio_getconfig(tBTA_AV_HNDL bta_av_handle,
+                                        uint8_t* p_sep_info_idx, uint8_t seid,
+                                        uint8_t* p_num_protect,
+                                        uint8_t* p_protect_info) {
+-  uint16_t peer_uuid = bta_av_co_cb.FindPeerUuid(bta_av_handle);
+-
+-  APPL_TRACE_DEBUG("%s: peer %s bta_av_handle=0x%x peer_uuid=0x%x", __func__,
+-                   peer_address.ToString().c_str(), bta_av_handle, peer_uuid);
+-
+-  switch (peer_uuid) {
+-    case UUID_SERVCLASS_AUDIO_SOURCE:
+-      return bta_av_co_cb.ProcessSinkGetConfig(
+-          bta_av_handle, peer_address, p_codec_info, p_sep_info_idx, seid,
+-          p_num_protect, p_protect_info);
+-    case UUID_SERVCLASS_AUDIO_SINK:
+-      return bta_av_co_cb.ProcessSourceGetConfig(
+-          bta_av_handle, peer_address, p_codec_info, p_sep_info_idx, seid,
+-          p_num_protect, p_protect_info);
+-    default:
+-      break;
++  tBTA_AV_SCB* p_scb = bta_av_hndl_to_scb(bta_av_handle);
++  if (p_scb == nullptr) {
++      APPL_TRACE_ERROR("%s: could not find SCB for bta_av_handle 0x%x",
++                        __func__, bta_av_handle);
++      return A2DP_FAIL;
++  }
++
++  uint16_t uuid_int = p_scb->uuid_int;
++  APPL_TRACE_DEBUG("%s: peer %s bta_av_handle=0x%x uuid_int=0x%x", __func__,
++                    peer_address.ToString().c_str(), bta_av_handle, uuid_int);
++
++  switch (uuid_int) {
++      case UUID_SERVCLASS_AUDIO_SOURCE:
++          // Ali is Source → find shiba's Sink SEP
++          return bta_av_co_cb.ProcessSourceGetConfig(
++              bta_av_handle, peer_address, p_codec_info, p_sep_info_idx,
++              seid, p_num_protect, p_protect_info);
++      case UUID_SERVCLASS_AUDIO_SINK:
++          // Ali is Sink → find shiba's Source SEP
++          return bta_av_co_cb.ProcessSinkGetConfig(
++              bta_av_handle, peer_address, p_codec_info, p_sep_info_idx,
++              seid, p_num_protect, p_protect_info);
++      default:
++          break;
+   }
+   APPL_TRACE_ERROR(
+-      "%s: peer %s : Invalid peer UUID: 0x%x for bta_av_handle 0x%x",
+-      peer_address.ToString().c_str(), peer_uuid, bta_av_handle);
++      "%s: peer %s : Invalid uuid_int: 0x%x for bta_av_handle 0x%x",
++      __func__, peer_address.ToString().c_str(), uuid_int, bta_av_handle);
+   return A2DP_FAIL;
+ }
+ 
+diff --git a/btif/include/btif_av.h b/btif/include/btif_av.h
+index 0a3095ee5..a55b1a015 100644
+--- a/btif/include/btif_av.h
++++ b/btif/include/btif_av.h
+@@ -31,6 +31,14 @@
+ // #include "bta/include/bta_av_api.h"
+ // #include "btif/include/btif_common.h"
+ 
++bt_status_t btif_av_source_disconnect(const RawAddress& peer_address);
++
++
++bt_status_t btif_av_sink_disconnect(const RawAddress& peer_address);
++
++
++enum class A2dpType { kSource, kSink, kUnknown };
++
+ /**
+  * When the local device is A2DP source, get the address of the active peer.
+  */
+@@ -96,6 +104,7 @@ uint8_t btif_av_get_peer_sep(void);
+  */
+ void btif_av_clear_remote_suspend_flag(void);
+ 
++
+ /**
+  * Check whether the connected A2DP peer supports EDR.
+  *
+@@ -103,9 +112,10 @@ void btif_av_clear_remote_suspend_flag(void);
+  * Otherwise, the answer will be always false.
+  *
+  * @param peer_address the peer address
++ * @param local_a2dp_type type of local a2dp profile.
+  * @return true if the remote peer is capable of EDR
+  */
+-bool btif_av_is_peer_edr(const RawAddress& peer_address);
++bool btif_av_is_peer_edr(const RawAddress& peer_address, const A2dpType local_a2dp_type);
+ 
+ /**
+  * Check whether the connected A2DP peer supports 3 Mbps EDR.
+@@ -114,17 +124,20 @@ bool btif_av_is_peer_edr(const RawAddress& peer_address);
+  * Otherwise, the answer will be always false.
+  *
+  * @param peer_address the peer address
++ * @param local_a2dp_type type of local a2dp profile.
+  * @return true if the remote peer is capable of EDR and supports 3 Mbps
+  */
+-bool btif_av_peer_supports_3mbps(const RawAddress& peer_address);
++bool btif_av_peer_supports_3mbps(const RawAddress& peer_address, const A2dpType local_a2dp_type);
+ 
+ /**
+  * Check whether the mandatory codec is more preferred for this peer.
+  *
+  * @param peer_address the target peer address
++ * @param local_a2dp_type type of local a2dp profile.
+  * @return true if optional codecs are not preferred to be used
+  */
+-bool btif_av_peer_prefers_mandatory_codec(const RawAddress& peer_address);
++bool btif_av_peer_prefers_mandatory_codec(const RawAddress& peer_address,
++                                          const A2dpType local_a2dp_type);
+ 
+ /**
+  * Report A2DP Source Codec State for a peer.
+@@ -163,7 +176,7 @@ bt_status_t btif_av_sink_execute_service(bool enable);
+  *
+  * @param peer_address the disconnected peer address
+  */
+-void btif_av_acl_disconnected(const RawAddress& peer_address);
++void btif_av_acl_disconnected(const RawAddress& peer_address, const A2dpType local_a2dp_type);
+ 
+ /**
+  * Dump debug-related information for the BTIF AV module.
+@@ -178,8 +191,10 @@ void btif_debug_av_dump(int fd);
+  *
+  * @param peer_address the address of the peer to report
+  * @param delay the delay to set in units of 1/10ms
++ * @param local_a2dp_type type of local a2dp profile.
+  */
+-void btif_av_set_audio_delay(const RawAddress& peer_address, uint16_t delay);
++void btif_av_set_audio_delay(const RawAddress& peer_address, uint16_t delay,
++                             const A2dpType local_a2dp_type);
+ 
+ /**
+  * Get the audio delay for the stream.
+@@ -221,6 +236,8 @@ bool btif_av_is_a2dp_offload_running(void);
+  */
+ bool btif_av_is_peer_silenced(const RawAddress& peer_address);
+ 
++bool btif_av_is_connected_addr(const RawAddress& peer_address, const A2dpType local_a2dp_type);
++
+ /**
+  * Set the dynamic audio buffer size
+  *
+@@ -228,4 +245,13 @@ bool btif_av_is_peer_silenced(const RawAddress& peer_address);
+  */
+ void btif_av_set_dynamic_audio_buffer_size(uint8_t dynamic_audio_buffer_size);
+ 
++bool btif_av_is_source_enabled(void);
++bool btif_av_both_enable(void);
++bool btif_av_src_sink_coexist_enabled(void);
++bool btif_av_is_sink_enabled(void);
++bool btif_av_peer_is_connected_sink(const RawAddress& peer_address);
++bool btif_av_peer_is_connected_source(const RawAddress& peer_address);
++bool btif_av_peer_is_sink(const RawAddress& peer_address);
++bool btif_av_peer_is_source(const RawAddress& peer_address);
++
+ #endif /* BTIF_AV_H */
+diff --git a/btif/include/btif_rc.h b/btif/include/btif_rc.h
+index cd2d0cc2f..6cbf3deeb 100644
+--- a/btif/include/btif_rc.h
++++ b/btif/include/btif_rc.h
+@@ -26,5 +26,7 @@ uint8_t btif_rc_get_connected_peer_handle(const RawAddress& peer_addr);
+ void btif_rc_check_handle_pending_play(const RawAddress& peer_addr,
+                                        bool bSendToApp);
+ bool btif_rc_is_connected_peer(const RawAddress& peer_addr);
++void btif_rc_check_pending_cmd(const RawAddress& peer_addr);
++void btif_rc_get_addr_by_handle(uint8_t handle, RawAddress& rc_addr);
+ 
+ #endif  // BTIF_RC_H
+diff --git a/btif/src/btif_av.cc b/btif/src/btif_av.cc
+index 0c0f64bce..c6209617b 100644
+--- a/btif/src/btif_av.cc
++++ b/btif/src/btif_av.cc
+@@ -50,6 +50,10 @@
+ #include "stack/include/btu.h"  // do_in_main_thread
+ #include "types/raw_address.h"
+ 
++// HARDCODED
++#define IOT_CONF_KEY_A2DP_CONN_FAIL_COUNT "ProfileA2dp_ConnectFailCount"
++
++
+ /*****************************************************************************
+  *  Constants & Macros
+  *****************************************************************************/
+@@ -258,6 +262,7 @@ class BtifAvPeer {
+   bool IsSource() const { return (peer_sep_ == AVDT_TSEP_SRC); }
+   bool IsSink() const { return (peer_sep_ == AVDT_TSEP_SNK); }
+   uint8_t PeerSep() const { return peer_sep_; }
++  void SetSep(uint8_t sep_type) { peer_sep_ = sep_type; }
+   /**
+    * Get the local device's Service Class UUID
+    *
+@@ -334,7 +339,7 @@ class BtifAvPeer {
+ 
+  private:
+   const RawAddress peer_address_;
+-  const uint8_t peer_sep_;  // SEP type of peer device
++  uint8_t peer_sep_;  // SEP type of peer device
+   tBTA_AV_HNDL bta_handle_;
+   const uint8_t peer_id_;
+   BtifAvStateMachine state_machine_;
+@@ -519,11 +524,21 @@ class BtifAvSource {
+         peer_address, codec_preferences, std::move(peer_ready_promise));
+   }
+ 
++  /**
++   * Get number of saved peers.
++   */
++  int GetPeersCount() const {
++    std::lock_guard<std::recursive_mutex> lock(btifavsource_peers_lock_);
++    return peers_.size();
++  }
++
+   const std::map<RawAddress, BtifAvPeer*>& Peers() const { return peers_; }
+ 
+   void RegisterAllBtaHandles();
+   void DeregisterAllBtaHandles();
+   void BtaHandleRegistered(uint8_t peer_id, tBTA_AV_HNDL bta_handle);
++  BtifAvPeer* popPeer(const RawAddress& peer_address);
++  void AddPeer(BtifAvPeer* peer);
+ 
+  private:
+   void CleanupAllPeers();
+@@ -536,6 +551,7 @@ class BtifAvSource {
+   std::set<RawAddress> silenced_peers_;
+   RawAddress active_peer_;
+   std::map<uint8_t, tBTA_AV_HNDL> peer_id2bta_handle_;
++  mutable std::recursive_mutex btifavsource_peers_lock_;
+ };
+ 
+ class BtifAvSink {
+@@ -609,16 +625,17 @@ class BtifAvSink {
+       return true;  // Nothing has changed
+     }
+     if (peer_address.IsEmpty()) {
+-      BTIF_TRACE_EVENT("%s: peer address is empty, shutdown the Audio sink",
++      // Warning, try to set to empty peer address
++      BTIF_TRACE_EVENT("%s: WARNING: peer address is empty!",
+                        __func__);
+-      if (!bta_av_co_set_active_peer(peer_address)) {
++      /*if (!bta_av_co_set_active_peer(peer_address)) {
+         LOG(WARNING) << __func__
+                      << ": unable to set active peer to empty in BtaAvCo";
+       }
+       btif_a2dp_sink_end_session(active_peer_);
+       btif_a2dp_sink_shutdown();
+       active_peer_ = peer_address;
+-      peer_ready_promise.set_value();
++      peer_ready_promise.set_value();*/
+       return true;
+     }
+ 
+@@ -639,11 +656,21 @@ class BtifAvSink {
+     return true;
+   }
+ 
++    /**
++   * Get number of saved peers.
++   */
++  int GetPeersCount() const {
++    std::lock_guard<std::recursive_mutex> lock(btifavsink_peers_lock_);
++    return peers_.size();
++  }
++
+   const std::map<RawAddress, BtifAvPeer*>& Peers() const { return peers_; }
+ 
+   void RegisterAllBtaHandles();
+   void DeregisterAllBtaHandles();
+   void BtaHandleRegistered(uint8_t peer_id, tBTA_AV_HNDL bta_handle);
++  BtifAvPeer* popPeer(const RawAddress& peer_address);
++  void AddPeer(BtifAvPeer* peer);
+ 
+  private:
+   void CleanupAllPeers();
+@@ -654,6 +681,7 @@ class BtifAvSink {
+   std::map<RawAddress, BtifAvPeer*> peers_;
+   RawAddress active_peer_;
+   std::map<uint8_t, tBTA_AV_HNDL> peer_id2bta_handle_;
++  mutable std::recursive_mutex btifavsink_peers_lock_;
+ };
+ 
+ /*****************************************************************************
+@@ -688,9 +716,10 @@ static void btif_av_handle_event(uint8_t peer_sep,
+                                  tBTA_AV_HNDL bta_handle,
+                                  const BtifAvEvent& btif_av_event);
+ static void btif_report_connection_state(const RawAddress& peer_address,
+-                                         btav_connection_state_t state);
+-static void btif_report_audio_state(const RawAddress& peer_address,
+-                                    btav_audio_state_t state);
++                                         btav_connection_state_t state, const bt_status_t status,
++                                         uint8_t error_code, const A2dpType local_a2dp_type);
++static void btif_report_audio_state(const RawAddress& peer_address, btav_audio_state_t state,
++                                    const A2dpType local_a2dp_type);
+ static void btif_av_report_sink_audio_config_state(
+     const RawAddress& peer_address, int sample_rate, int channel_count);
+ static void btif_av_query_mandatory_codec_priority(
+@@ -707,9 +736,33 @@ static BtifAvPeer* btif_av_source_find_peer(const RawAddress& peer_address) {
+ static BtifAvPeer* btif_av_sink_find_peer(const RawAddress& peer_address) {
+   return btif_av_sink.FindPeer(peer_address);
+ }
+-static BtifAvPeer* btif_av_find_peer(const RawAddress& peer_address) {
+-  if (btif_av_source.Enabled()) return btif_av_source_find_peer(peer_address);
+-  if (btif_av_sink.Enabled()) return btif_av_sink_find_peer(peer_address);
++static BtifAvPeer* btif_av_find_peer(const RawAddress& peer_address,
++                                     const A2dpType local_a2dp_type) {
++  if (btif_av_source.Enabled() && local_a2dp_type == A2dpType::kSource) {
++    BtifAvPeer* sourcePeer = btif_av_source_find_peer(peer_address);
++    if (sourcePeer != nullptr) {
++      return sourcePeer;
++    }
++  }
++  if (btif_av_sink.Enabled() && local_a2dp_type == A2dpType::kSink) {
++    BtifAvPeer* sinkPeer = btif_av_sink_find_peer(peer_address);
++    if (sinkPeer != nullptr) {
++      return sinkPeer;
++    }
++  }
++  if (btif_av_source.Enabled()) {
++    BtifAvPeer* sourcePeer = btif_av_source_find_peer(peer_address);
++    if (sourcePeer != nullptr) {
++      return sourcePeer;
++    }
++  }
++  if (btif_av_sink.Enabled()) {
++    BtifAvPeer* sinkPeer = btif_av_sink_find_peer(peer_address);
++    if (sinkPeer != nullptr) {
++      return sinkPeer;
++    }
++  }
++  LOG_INFO("Unable to find the peer %s", peer_address.ToString().c_str());
+   return nullptr;
+ }
+ static BtifAvPeer* btif_av_find_active_peer() {
+@@ -720,6 +773,33 @@ static BtifAvPeer* btif_av_find_active_peer() {
+   return nullptr;
+ }
+ 
++const RawAddress& btif_av_find_by_handle(tBTA_AV_HNDL bta_handle) {
++  BtifAvPeer* peer = nullptr;
++  if (btif_av_both_enable()) {
++    peer = btif_av_source.FindPeerByHandle(bta_handle);
++    if (peer == nullptr) {
++      peer = btif_av_sink.FindPeerByHandle(bta_handle);
++    }
++    if (peer == nullptr) {
++      return RawAddress::kEmpty;
++    }
++
++    return peer->PeerAddress();
++  }
++  if (btif_av_source.Enabled()) {
++    peer = btif_av_source.FindPeerByHandle(bta_handle);
++  }
++  if (btif_av_sink.Enabled()) {
++    peer = btif_av_sink.FindPeerByHandle(bta_handle);
++  }
++
++  if (peer == nullptr) {
++    return RawAddress::kEmpty;
++  }
++
++  return peer->PeerAddress();
++}
++
+ /*****************************************************************************
+  * Local helper functions
+  *****************************************************************************/
+@@ -1050,7 +1130,16 @@ BtifAvPeer* BtifAvSource::FindOrCreatePeer(const RawAddress& peer_address,
+   // Find next availabie Peer ID to use
+   uint8_t peer_id;
+   for (peer_id = kPeerIdMin; peer_id < kPeerIdMax; peer_id++) {
+-    if (FindPeerByPeerId(peer_id) == nullptr) break;
++    if (btif_av_src_sink_coexist_enabled() && btif_av_both_enable()) {
++      if (FindPeerByPeerId(peer_id) == nullptr &&
++          btif_av_sink.FindPeerByPeerId(peer_id) == nullptr) {
++        break;
++      }
++    } else {
++      if (FindPeerByPeerId(peer_id) == nullptr) {
++        break;
++      }
++    }
+   }
+   if (peer_id == kPeerIdMax) {
+     BTIF_TRACE_ERROR(
+@@ -1174,6 +1263,24 @@ void BtifAvSource::BtaHandleRegistered(uint8_t peer_id,
+   }
+ }
+ 
++BtifAvPeer* BtifAvSource::popPeer(const RawAddress& peer_address) {
++  std::lock_guard<std::recursive_mutex> lock(btifavsource_peers_lock_);
++  auto it = peers_.find(peer_address);
++  if (it == peers_.end()) {
++    return nullptr;
++  }
++  BtifAvPeer* peer = it->second;
++  peers_.erase(it);
++  LOG_INFO("peer=%s, state=%d", peer->PeerAddress().ToString().c_str(), peer->StateMachine().StateId());
++  return peer;
++}
++
++void BtifAvSource::AddPeer(BtifAvPeer* peer) {
++  std::lock_guard<std::recursive_mutex> lock(btifavsource_peers_lock_);
++  LOG_INFO("peer=%s, state=%d", peer->PeerAddress().ToString().c_str(), peer->StateMachine().StateId());
++  peers_.insert(std::make_pair(peer->PeerAddress(), peer));
++}
++
+ BtifAvSink::~BtifAvSink() { CleanupAllPeers(); }
+ 
+ bt_status_t BtifAvSink::Init(btav_sink_callbacks_t* callbacks,
+@@ -1255,7 +1362,18 @@ BtifAvPeer* BtifAvSink::FindOrCreatePeer(const RawAddress& peer_address,
+   // Find next availabie Peer ID to use
+   uint8_t peer_id;
+   for (peer_id = kPeerIdMin; peer_id < kPeerIdMax; peer_id++) {
+-    if (FindPeerByPeerId(peer_id) == nullptr) break;
++    /* because the peer id may be in source cb and we cannot use it */
++    if (btif_av_both_enable()) {
++      if (FindPeerByPeerId(peer_id) == nullptr &&
++          btif_av_source.FindPeerByPeerId(peer_id) == nullptr) {
++        break;
++      }
++
++    } else {
++      if (FindPeerByPeerId(peer_id) == nullptr) {
++        break;
++      }
++    }
+   }
+   if (peer_id == kPeerIdMax) {
+     BTIF_TRACE_ERROR(
+@@ -1284,6 +1402,9 @@ BtifAvPeer* BtifAvSink::FindOrCreatePeer(const RawAddress& peer_address,
+   peer = new BtifAvPeer(peer_address, AVDT_TSEP_SRC, bta_handle, peer_id);
+   peers_.insert(std::make_pair(peer_address, peer));
+   peer->Init();
++  if (active_peer_.IsEmpty()) {
++    active_peer_ = peer_address;
++  }
+   return peer;
+ }
+ 
+@@ -1378,6 +1499,25 @@ void BtifAvSink::BtaHandleRegistered(uint8_t peer_id, tBTA_AV_HNDL bta_handle) {
+   }
+ }
+ 
++BtifAvPeer* BtifAvSink::popPeer(const RawAddress& peer_address) {
++  std::lock_guard<std::recursive_mutex> lock(btifavsink_peers_lock_);
++  auto it = peers_.find(peer_address);
++  if (it == peers_.end()) {
++    return nullptr;
++  }
++  BtifAvPeer* peer = it->second;
++  peers_.erase(it);
++  LOG_INFO("peer=%s, state=%d", peer->PeerAddress().ToString().c_str(), peer->StateMachine().StateId());
++  return peer;
++}
++
++void BtifAvSink::AddPeer(BtifAvPeer* peer) {
++  std::lock_guard<std::recursive_mutex> lock(btifavsink_peers_lock_);
++  LOG_INFO("peer=%s, state=%d", peer->PeerAddress().ToString().c_str(), peer->StateMachine().StateId());
++  peers_.insert(std::make_pair(peer->PeerAddress(), peer));
++}
++
++
+ void BtifAvStateMachine::StateIdle::OnEnter() {
+   BTIF_TRACE_DEBUG("%s: Peer %s", __PRETTY_FUNCTION__,
+                    peer_.PeerAddress().ToString().c_str());
+@@ -1494,10 +1634,24 @@ bool BtifAvStateMachine::StateIdle::ProcessEvent(uint32_t event, void* p_data) {
+       // Check whether connection is allowed
+       if (peer_.IsSink()) {
+         can_connect = btif_av_source.AllowedToConnect(peer_.PeerAddress());
+-        if (!can_connect) src_disconnect_sink(peer_.PeerAddress());
++        if (!can_connect) {
++          LOG_ERROR("Source profile doesn't allow connection to peer:%s", peer_.PeerAddress().ToString().c_str());
++          if (btif_av_src_sink_coexist_enabled()) {
++            BTA_AvCloseRc((reinterpret_cast<tBTA_AV*>(p_data))->rc_open.rc_handle);
++          } else {
++            btif_av_source_disconnect(peer_.PeerAddress());
++          }
++        }
+       } else if (peer_.IsSource()) {
+         can_connect = btif_av_sink.AllowedToConnect(peer_.PeerAddress());
+-        if (!can_connect) sink_disconnect_src(peer_.PeerAddress());
++        if (!can_connect) {
++          LOG_ERROR("Sink profile doesn't allow connection to peer:%s", peer_.PeerAddress().ToString().c_str());
++          if (btif_av_src_sink_coexist_enabled()) {
++            BTA_AvCloseRc((reinterpret_cast<tBTA_AV*>(p_data))->rc_open.rc_handle);
++          } else {
++            btif_av_sink_disconnect(peer_.PeerAddress());
++          }
++        }
+       }
+       if (!can_connect) {
+         BTIF_TRACE_ERROR(
+@@ -1506,14 +1660,22 @@ bool BtifAvStateMachine::StateIdle::ProcessEvent(uint32_t event, void* p_data) {
+             __PRETTY_FUNCTION__, peer_.PeerAddress().ToString().c_str());
+         break;
+       }
+-      if (btif_av_source.Enabled()) {
+-        alarm_set_on_mloop(
+-            peer_.AvOpenOnRcTimer(), BtifAvPeer::kTimeoutAvOpenOnRcMs,
+-            btif_av_source_initiate_av_open_timer_timeout, &peer_);
+-      } else if (btif_av_sink.Enabled()) {
+-        alarm_set_on_mloop(peer_.AvOpenOnRcTimer(),
+-                           BtifAvPeer::kTimeoutAvOpenOnRcMs,
+-                           btif_av_sink_initiate_av_open_timer_timeout, &peer_);
++      if (btif_av_src_sink_coexist_enabled()) {
++        if (peer_.IsSource()) {
++          alarm_set_on_mloop(peer_.AvOpenOnRcTimer(), BtifAvPeer::kTimeoutAvOpenOnRcMs,
++                             btif_av_sink_initiate_av_open_timer_timeout, &peer_);
++        } else {
++          alarm_set_on_mloop(peer_.AvOpenOnRcTimer(), BtifAvPeer::kTimeoutAvOpenOnRcMs,
++                             btif_av_source_initiate_av_open_timer_timeout, &peer_);
++        }
++      } else {
++        if (btif_av_source.Enabled()) {
++          alarm_set_on_mloop(peer_.AvOpenOnRcTimer(), BtifAvPeer::kTimeoutAvOpenOnRcMs,
++                             btif_av_source_initiate_av_open_timer_timeout, &peer_);
++        } else if (btif_av_sink.Enabled()) {
++          alarm_set_on_mloop(peer_.AvOpenOnRcTimer(), BtifAvPeer::kTimeoutAvOpenOnRcMs,
++                             btif_av_sink_initiate_av_open_timer_timeout, &peer_);
++        }
+       }
+       if (event == BTA_AV_RC_OPEN_EVT) {
+         btif_rc_handler(event, (tBTA_AV*)p_data);
+@@ -1553,40 +1715,73 @@ bool BtifAvStateMachine::StateIdle::ProcessEvent(uint32_t event, void* p_data) {
+         state = BTAV_CONNECTION_STATE_CONNECTED;
+         av_state = BtifAvStateMachine::kStateOpened;
+         peer_.SetEdr(p_bta_data->open.edr);
+-        CHECK(peer_.PeerSep() == p_bta_data->open.sep);
+-        // Check whether connection is allowed
+-        if (peer_.IsSink()) {
+-          can_connect = btif_av_source.AllowedToConnect(peer_.PeerAddress());
+-          if (!can_connect) src_disconnect_sink(peer_.PeerAddress());
+-        } else if (peer_.IsSource()) {
+-          can_connect = btif_av_sink.AllowedToConnect(peer_.PeerAddress());
+-          if (!can_connect) sink_disconnect_src(peer_.PeerAddress());
++        if (btif_av_src_sink_coexist_enabled()) {
++          BTIF_TRACE_VERBOSE("Peer %s sep=%hhu, open_sep=%hhu", peer_.PeerAddress().ToString().c_str(), peer_.PeerSep(), p_bta_data->open.sep);
++          /* if peer is wrong sep type, move it to BtifAvSxxx */
++          if (peer_.PeerSep() != p_bta_data->open.sep) {
++            BtifAvPeer* tmp_peer = nullptr;
++            if (peer_.PeerSep() == AVDT_TSEP_SNK) {
++              tmp_peer = btif_av_source.popPeer(peer_.PeerAddress());
++
++              if (peer_.PeerAddress() != tmp_peer->PeerAddress()) {
++                LOG_ERROR("error, not same peer");
++              }
++
++              btif_av_sink.AddPeer(tmp_peer);
++            } else {
++              tmp_peer = btif_av_sink.popPeer(peer_.PeerAddress());
++
++              if (peer_.PeerAddress() != tmp_peer->PeerAddress()) {
++                LOG_ERROR("error, not same peer");
++              }
++
++              btif_av_source.AddPeer(tmp_peer);
++            }
++            peer_.SetSep(p_bta_data->open.sep);
++          }
++          if (btif_rc_is_connected_peer(peer_.PeerAddress())) {
++            BTIF_TRACE_VERBOSE("AVRCP connected, update avrc sep");
++            BTA_AvSetPeerSep(peer_.PeerAddress(), peer_.PeerSep());
++          }
++          btif_rc_check_pending_cmd(p_bta_data->open.bd_addr);
+         }
+-      } else {
+-        state = BTAV_CONNECTION_STATE_DISCONNECTED;
+-        av_state = BtifAvStateMachine::kStateIdle;
+-      }
++        can_connect = peer_.IsSink() ? btif_av_source.AllowedToConnect(peer_.PeerAddress())
++                                     : btif_av_sink.AllowedToConnect(peer_.PeerAddress());
+ 
+-      if (!can_connect) {
+-        BTIF_TRACE_ERROR(
+-            "%s: Cannot connect to peer %s: too many connected "
+-            "peers",
+-            __PRETTY_FUNCTION__, peer_.PeerAddress().ToString().c_str());
+-      } else {
+-        // Report the connection state to the application
+-        btif_report_connection_state(peer_.PeerAddress(), state);
+-        // Change state to Open/Idle based on the status
+-        peer_.StateMachine().TransitionTo(av_state);
+-        if (peer_.IsSink()) {
+-          // If queued PLAY command, send it now
+-          btif_rc_check_handle_pending_play(
+-              p_bta_data->open.bd_addr,
+-              (p_bta_data->open.status == BTA_AV_SUCCESS));
+-        } else if (peer_.IsSource() &&
+-                   (p_bta_data->open.status == BTA_AV_SUCCESS)) {
+-          // Bring up AVRCP connection as well
+-          BTA_AvOpenRc(peer_.BtaHandle());
++        if (!can_connect) {
++          LOG_ERROR("Cannot connect to peer %s: too many connected peers", peer_.PeerAddress().ToString().c_str());
++
++          if (peer_.IsSink()) {
++            btif_av_source_disconnect(peer_.PeerAddress());
++          } else if (peer_.IsSource()) {
++            btif_av_sink_disconnect(peer_.PeerAddress());
++          }
++
++          btif_report_connection_state(peer_.PeerAddress(), BTAV_CONNECTION_STATE_DISCONNECTED,
++                                       bt_status_t::BT_STATUS_NOMEM, BTA_AV_FAIL_RESOURCES,
++                                       peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
++          peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateIdle);
++        } else {
++          if (peer_.IsSink()) {
++            // If queued PLAY command, send it now
++            btif_rc_check_handle_pending_play(p_bta_data->open.bd_addr,
++                                              (p_bta_data->open.status == BTA_AV_SUCCESS));
++          } else if (peer_.IsSource() && (p_bta_data->open.status == BTA_AV_SUCCESS)) {
++            // Bring up AVRCP connection as well
++            BTA_AvOpenRc(peer_.BtaHandle());
++          }
++          btif_report_connection_state(peer_.PeerAddress(), BTAV_CONNECTION_STATE_CONNECTED,
++                                       bt_status_t::BT_STATUS_SUCCESS, BTA_AV_SUCCESS,
++                                       peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
++          peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateOpened);
+         }
++
++      } else {
++        btif_report_connection_state(peer_.PeerAddress(), BTAV_CONNECTION_STATE_DISCONNECTED,
++                                     bt_status_t::BT_STATUS_FAIL, status,
++                                     peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
++        peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateIdle);
++        //DEVICE_IOT_CONFIG_ADDR_INT_ADD_ONE(peer_.PeerAddress(), IOT_CONF_KEY_A2DP_CONN_FAIL_COUNT);
+       }
+       btif_queue_advance();
+     } break;
+@@ -1636,9 +1831,15 @@ void BtifAvStateMachine::StateOpening::OnEnter() {
+   BTIF_TRACE_DEBUG("%s: Peer %s", __PRETTY_FUNCTION__,
+                    peer_.PeerAddress().ToString().c_str());
+ 
+-  // Inform the application that we are entering connecting state
+-  btif_report_connection_state(peer_.PeerAddress(),
+-                               BTAV_CONNECTION_STATE_CONNECTING);
++  if (btif_av_both_enable()) {
++    /* if peer connect to us, don't know which role it is */
++    if (!peer_.SelfInitiatedConnection()) {
++      return;
++    }
++  }
++  btif_report_connection_state(peer_.PeerAddress(), BTAV_CONNECTION_STATE_CONNECTING,
++                               bt_status_t::BT_STATUS_SUCCESS, BTA_AV_SUCCESS,
++                               peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
+ }
+ 
+ void BtifAvStateMachine::StateOpening::OnExit() {
+@@ -1667,8 +1868,9 @@ bool BtifAvStateMachine::StateOpening::ProcessEvent(uint32_t event,
+           "%s: Peer %s : event=%s: transitioning to Idle due to ACL Disconnect",
+           __PRETTY_FUNCTION__, peer_.PeerAddress().ToString().c_str(),
+           BtifAvEvent::EventName(event).c_str());
+-      btif_report_connection_state(peer_.PeerAddress(),
+-                                   BTAV_CONNECTION_STATE_DISCONNECTED);
++      btif_report_connection_state(peer_.PeerAddress(), BTAV_CONNECTION_STATE_DISCONNECTED,
++                                   bt_status_t::BT_STATUS_FAIL, BTA_AV_FAIL,
++                                   peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
+       peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateIdle);
+       if (peer_.SelfInitiatedConnection()) {
+         btif_queue_advance();
+@@ -1679,8 +1881,9 @@ bool BtifAvStateMachine::StateOpening::ProcessEvent(uint32_t event,
+                          peer_.PeerAddress().ToString().c_str(),
+                          BtifAvEvent::EventName(event).c_str(),
+                          peer_.FlagsToString().c_str());
+-      btif_report_connection_state(peer_.PeerAddress(),
+-                                   BTAV_CONNECTION_STATE_DISCONNECTED);
++      btif_report_connection_state(peer_.PeerAddress(), BTAV_CONNECTION_STATE_DISCONNECTED,
++                                   bt_status_t::BT_STATUS_AUTH_REJECTED, BTA_AV_FAIL,
++                                   peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
+       peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateIdle);
+       if (peer_.SelfInitiatedConnection()) {
+         btif_queue_advance();
+@@ -1688,43 +1891,97 @@ bool BtifAvStateMachine::StateOpening::ProcessEvent(uint32_t event,
+       break;
+ 
+     case BTA_AV_OPEN_EVT: {
+-      tBTA_AV* p_bta_data = (tBTA_AV*)p_data;
+-      btav_connection_state_t state;
++      tBTA_AV* p_bta_data = reinterpret_cast<tBTA_AV*>(p_data);
+       int av_state;
+       tBTA_AV_STATUS status = p_bta_data->open.status;
+ 
+-      LOG_INFO("%s: Peer %s : event=%s flags=%s status=%d(%s) edr=0x%x",
+-               __PRETTY_FUNCTION__, peer_.PeerAddress().ToString().c_str(),
+-               BtifAvEvent::EventName(event).c_str(),
+-               peer_.FlagsToString().c_str(), status,
+-               (status == BTA_AV_SUCCESS) ? "SUCCESS" : "FAILED",
+-               p_bta_data->open.edr);
++      LOG_INFO("Peer %s : event=%s flags=%s status=%d(%s) edr=0x%x", peer_.PeerAddress().ToString().c_str(),
++               BtifAvEvent::EventName(event).c_str(), peer_.FlagsToString().c_str(), status,
++               (status == BTA_AV_SUCCESS) ? "SUCCESS" : "FAILED", p_bta_data->open.edr);
+ 
+       if (p_bta_data->open.status == BTA_AV_SUCCESS) {
+-        state = BTAV_CONNECTION_STATE_CONNECTED;
+         av_state = BtifAvStateMachine::kStateOpened;
+         peer_.SetEdr(p_bta_data->open.edr);
+-        CHECK(peer_.PeerSep() == p_bta_data->open.sep);
++        if (btif_av_src_sink_coexist_enabled()) {
++          BTIF_TRACE_VERBOSE("Peer %s sep=%hhu, open_sep=%hhu", peer_.PeerAddress().ToString().c_str(), peer_.PeerSep(), p_bta_data->open.sep);
++          /* if peer is wrong sep type, move it to BtifAvSxxx */
++          if (peer_.PeerSep() != p_bta_data->open.sep) {
++            BtifAvPeer* tmp_peer = nullptr;
++            if (peer_.PeerSep() == AVDT_TSEP_SNK) {
++              tmp_peer = btif_av_source.popPeer(peer_.PeerAddress());
++
++              if (peer_.PeerAddress() != tmp_peer->PeerAddress()) {
++                LOG_ERROR("error, not same peer");
++              }
++
++              btif_av_sink.AddPeer(tmp_peer);
++            } else {
++              tmp_peer = btif_av_sink.popPeer(peer_.PeerAddress());
++
++              if (peer_.PeerAddress() != tmp_peer->PeerAddress()) {
++                LOG_ERROR("error, not same peer");
++              }
++
++              btif_av_source.AddPeer(tmp_peer);
++            }
++            peer_.SetSep(p_bta_data->open.sep);
++          }
++          if (btif_rc_is_connected_peer(peer_.PeerAddress())) {
++            BTIF_TRACE_VERBOSE("AVRCP connected, update avrc sep");
++            BTA_AvSetPeerSep(peer_.PeerAddress(), peer_.PeerSep());
++          }
++          btif_rc_check_pending_cmd(p_bta_data->open.bd_addr);
++        }
++        //log::assert_that(peer_.PeerSep() == p_bta_data->open.sep,
++         //                "assert failed: peer_.PeerSep() == p_bta_data->open.sep");
++        /** normally it can be checked in IDLE PENDING/CONNECT_REQ, in case:
++         * 1 speacker connected to DUT and phone connect DUT, because
++         * default
++         * connect req is as SINK peer. only at here, we can know which
++         * role
++         *  it is.@{ */
++        if (btif_av_src_sink_coexist_enabled()) {
++          bool can_connect = true;
++          if (peer_.IsSink()) {
++            can_connect = btif_av_source.AllowedToConnect(peer_.PeerAddress());
++            if (!can_connect) {
++              btif_av_source_disconnect(peer_.PeerAddress());
++            }
++          } else if (peer_.IsSource()) {
++            can_connect = btif_av_sink.AllowedToConnect(peer_.PeerAddress());
++            if (!can_connect) {
++              btif_av_sink_disconnect(peer_.PeerAddress());
++            }
++          }
++        }
++        /** @} */
++
++        // Report the connection state to the application
++        btif_report_connection_state(peer_.PeerAddress(), BTAV_CONNECTION_STATE_CONNECTED,
++                                     bt_status_t::BT_STATUS_SUCCESS, BTA_AV_SUCCESS,
++                                     peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
++        //log_counter_metrics_btif(
++          //      android::bluetooth::CodePathCounterKeyEnum::A2DP_CONNECTION_SUCCESS, 1);
+       } else {
+         if (btif_rc_is_connected_peer(peer_.PeerAddress())) {
+           // Disconnect the AVRCP connection, in case the A2DP connectiton
+           // failed for any reason.
+-          BTIF_TRACE_WARNING("%s: Peer %s : Disconnecting AVRCP",
+-                             __PRETTY_FUNCTION__,
+-                             peer_.PeerAddress().ToString().c_str());
+-          uint8_t peer_handle =
+-              btif_rc_get_connected_peer_handle(peer_.PeerAddress());
++          LOG_WARN("Peer %s : Disconnecting AVRCP", peer_.PeerAddress().ToString().c_str());
++          uint8_t peer_handle = btif_rc_get_connected_peer_handle(peer_.PeerAddress());
+           if (peer_handle != BTRC_HANDLE_NONE) {
+             BTA_AvCloseRc(peer_handle);
+           }
++          //DEVICE_IOT_CONFIG_ADDR_INT_ADD_ONE(peer_.PeerAddress(),
++          //                                   IOT_CONF_KEY_A2DP_CONN_FAIL_COUNT);
+         }
+-        state = BTAV_CONNECTION_STATE_DISCONNECTED;
+         av_state = BtifAvStateMachine::kStateIdle;
++        // Report the connection state to the application
++        btif_report_connection_state(peer_.PeerAddress(), BTAV_CONNECTION_STATE_DISCONNECTED,
++                                     bt_status_t::BT_STATUS_FAIL, status,
++                                     peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
++        //log_counter_metrics_btif(
++          //      android::bluetooth::CodePathCounterKeyEnum::A2DP_CONNECTION_FAILURE, 1);
+       }
+-
+-      // Report the connection state to the application
+-      btif_report_connection_state(peer_.PeerAddress(), state);
+-      // Change state to Open/Idle based on the status
+       peer_.StateMachine().TransitionTo(av_state);
+       if (peer_.IsSink()) {
+         // If queued PLAY command, send it now
+@@ -1734,7 +1991,10 @@ bool BtifAvStateMachine::StateOpening::ProcessEvent(uint32_t event,
+       } else if (peer_.IsSource() &&
+                  (p_bta_data->open.status == BTA_AV_SUCCESS)) {
+         // Bring up AVRCP connection as well
+-        BTA_AvOpenRc(peer_.BtaHandle());
++        if (btif_av_src_sink_coexist_enabled() &&
++            btif_av_sink.AllowedToConnect(peer_.PeerAddress())) {
++          BTA_AvOpenRc(peer_.BtaHandle());
++        }
+       }
+       if (peer_.SelfInitiatedConnection()) {
+         btif_queue_advance();
+@@ -1744,6 +2004,11 @@ bool BtifAvStateMachine::StateOpening::ProcessEvent(uint32_t event,
+     case BTIF_AV_SINK_CONFIG_REQ_EVT: {
+       const btif_av_sink_config_req_t* p_config_req =
+           static_cast<const btif_av_sink_config_req_t*>(p_data);
++      if (btif_av_both_enable()) {
++        btif_av_report_sink_audio_config_state(
++                p_config_req->peer_address, p_config_req->sample_rate, p_config_req->channel_count);
++        break;
++      }
+       if (peer_.IsSource()) {
+         btif_av_report_sink_audio_config_state(p_config_req->peer_address,
+                                                p_config_req->sample_rate,
+@@ -1782,8 +2047,9 @@ bool BtifAvStateMachine::StateOpening::ProcessEvent(uint32_t event,
+ 
+     case BTA_AV_CLOSE_EVT:
+       btif_a2dp_on_stopped(nullptr);
+-      btif_report_connection_state(peer_.PeerAddress(),
+-                                   BTAV_CONNECTION_STATE_DISCONNECTED);
++      btif_report_connection_state(peer_.PeerAddress(), BTAV_CONNECTION_STATE_DISCONNECTED,
++                                   bt_status_t::BT_STATUS_FAIL, BTA_AV_FAIL,
++                                   peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
+       peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateIdle);
+       if (peer_.SelfInitiatedConnection()) {
+         btif_queue_advance();
+@@ -1792,8 +2058,9 @@ bool BtifAvStateMachine::StateOpening::ProcessEvent(uint32_t event,
+ 
+     case BTIF_AV_DISCONNECT_REQ_EVT:
+       BTA_AvClose(peer_.BtaHandle());
+-      btif_report_connection_state(peer_.PeerAddress(),
+-                                   BTAV_CONNECTION_STATE_DISCONNECTED);
++      btif_report_connection_state(peer_.PeerAddress(), BTAV_CONNECTION_STATE_DISCONNECTED,
++                                   bt_status_t::BT_STATUS_FAIL, BTA_AV_FAIL,
++                                   peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
+       peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateIdle);
+       if (peer_.SelfInitiatedConnection()) {
+         btif_queue_advance();
+@@ -1937,8 +2204,9 @@ bool BtifAvStateMachine::StateOpened::ProcessEvent(uint32_t event,
+       }
+ 
+       // Inform the application that we are disconnecting
+-      btif_report_connection_state(peer_.PeerAddress(),
+-                                   BTAV_CONNECTION_STATE_DISCONNECTING);
++      btif_report_connection_state(peer_.PeerAddress(), BTAV_CONNECTION_STATE_DISCONNECTING,
++                                   bt_status_t::BT_STATUS_SUCCESS, BTA_AV_SUCCESS,
++                                   peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
+ 
+       // Wait in closing state until fully closed
+       peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateClosing);
+@@ -1963,8 +2231,9 @@ bool BtifAvStateMachine::StateOpened::ProcessEvent(uint32_t event,
+       }
+ 
+       // Inform the application that we are disconnected
+-      btif_report_connection_state(peer_.PeerAddress(),
+-                                   BTAV_CONNECTION_STATE_DISCONNECTED);
++      btif_report_connection_state(peer_.PeerAddress(), BTAV_CONNECTION_STATE_DISCONNECTED,
++                                   bt_status_t::BT_STATUS_SUCCESS, BTA_AV_SUCCESS,
++                                   peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
+       peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateIdle);
+       break;
+ 
+@@ -2050,7 +2319,8 @@ void BtifAvStateMachine::StateStarted::OnEnter() {
+ 
+   // Report that we have entered the Streaming stage. Usually, this should
+   // be followed by focus grant. See update_audio_focus_state()
+-  btif_report_audio_state(peer_.PeerAddress(), BTAV_AUDIO_STATE_STARTED);
++  btif_report_audio_state(peer_.PeerAddress(), BTAV_AUDIO_STATE_STARTED,
++                          peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
+ }
+ 
+ void BtifAvStateMachine::StateStarted::OnExit() {
+@@ -2124,8 +2394,9 @@ bool BtifAvStateMachine::StateStarted::ProcessEvent(uint32_t event,
+       }
+ 
+       // Inform the application that we are disconnecting
+-      btif_report_connection_state(peer_.PeerAddress(),
+-                                   BTAV_CONNECTION_STATE_DISCONNECTING);
++      btif_report_connection_state(peer_.PeerAddress(), BTAV_CONNECTION_STATE_DISCONNECTING,
++                                   bt_status_t::BT_STATUS_SUCCESS, BTA_AV_SUCCESS,
++                                   peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
+ 
+       // Wait in closing state until fully closed
+       peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateClosing);
+@@ -2166,7 +2437,8 @@ bool BtifAvStateMachine::StateStarted::ProcessEvent(uint32_t event,
+         state = BTAV_AUDIO_STATE_STOPPED;
+       }
+ 
+-      btif_report_audio_state(peer_.PeerAddress(), state);
++      btif_report_audio_state(peer_.PeerAddress(), state,
++                              peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
+       // Suspend completed, clear local pending flags while entering Opened
+       peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateOpened);
+     } break;
+@@ -2186,7 +2458,8 @@ bool BtifAvStateMachine::StateStarted::ProcessEvent(uint32_t event,
+         btif_a2dp_on_stopped(&p_av->suspend);
+       }
+ 
+-      btif_report_audio_state(peer_.PeerAddress(), BTAV_AUDIO_STATE_STOPPED);
++      btif_report_audio_state(peer_.PeerAddress(), BTAV_AUDIO_STATE_STOPPED,
++                              peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
+ 
+       // If stop was successful, change state to Open
+       if (p_av->suspend.status == BTA_AV_SUCCESS)
+@@ -2208,8 +2481,9 @@ bool BtifAvStateMachine::StateStarted::ProcessEvent(uint32_t event,
+       }
+ 
+       // Inform the application that we are disconnected
+-      btif_report_connection_state(peer_.PeerAddress(),
+-                                   BTAV_CONNECTION_STATE_DISCONNECTED);
++      btif_report_connection_state(peer_.PeerAddress(), BTAV_CONNECTION_STATE_DISCONNECTED,
++                                   bt_status_t::BT_STATUS_SUCCESS, BTA_AV_SUCCESS,
++                                   peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
+ 
+       peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateIdle);
+       break;
+@@ -2277,8 +2551,9 @@ bool BtifAvStateMachine::StateClosing::ProcessEvent(uint32_t event,
+ 
+     case BTA_AV_CLOSE_EVT:
+       // Inform the application that we are disconnecting
+-      btif_report_connection_state(peer_.PeerAddress(),
+-                                   BTAV_CONNECTION_STATE_DISCONNECTED);
++      btif_report_connection_state(peer_.PeerAddress(), BTAV_CONNECTION_STATE_DISCONNECTED,
++                                   bt_status_t::BT_STATUS_SUCCESS, BTA_AV_SUCCESS,
++                                   peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
+ 
+       peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateIdle);
+       break;
+@@ -2373,18 +2648,34 @@ static void btif_av_sink_initiate_av_open_timer_timeout(void* data) {
+  * @param state the connection state
+  */
+ static void btif_report_connection_state(const RawAddress& peer_address,
+-                                         btav_connection_state_t state) {
+-  LOG_INFO("%s: peer_address=%s state=%d", __func__,
+-           peer_address.ToString().c_str(), state);
++                                         btav_connection_state_t state, bt_status_t status,
++                                         uint8_t error_code, const A2dpType local_a2dp_type) {
++  LOG_INFO("peer=%s state=%d", peer_address.ToString().c_str(), state);
++  if (btif_av_src_sink_coexist_enabled() && btif_av_both_enable()) {
++    BtifAvPeer* peer = btif_av_find_peer(peer_address, local_a2dp_type);
++    if (peer == nullptr) {
++      LOG_ERROR("peer is null");
++      return;
++    }
++
++    if (peer->IsSink()) {
++      do_in_jni_thread(FROM_HERE, base::BindOnce(btif_av_source.Callbacks()->connection_state_cb, peer_address,
++                                      state, btav_error_t{}));
++    } else if (peer->IsSource()) {
++      do_in_jni_thread(FROM_HERE, base::BindOnce(btif_av_sink.Callbacks()->connection_state_cb, peer_address,
++                                      state, btav_error_t{}));
++    }
++    return;
++  }
+ 
+   if (btif_av_source.Enabled()) {
+-    do_in_jni_thread(FROM_HERE,
+-                     base::Bind(btif_av_source.Callbacks()->connection_state_cb,
+-                                peer_address, state));
++    do_in_jni_thread(FROM_HERE, base::BindOnce(btif_av_source.Callbacks()->connection_state_cb, peer_address,
++                                    state,
++                                    btav_error_t{.status = status, .error_code = error_code}));
+   } else if (btif_av_sink.Enabled()) {
+-    do_in_jni_thread(FROM_HERE,
+-                     base::Bind(btif_av_sink.Callbacks()->connection_state_cb,
+-                                peer_address, state));
++    do_in_jni_thread(FROM_HERE, base::BindOnce(btif_av_sink.Callbacks()->connection_state_cb, peer_address,
++                                    state,
++                                    btav_error_t{.status = status, .error_code = error_code}));
+   }
+ }
+ 
+@@ -2397,11 +2688,23 @@ static void btif_report_connection_state(const RawAddress& peer_address,
+  * @param peer_address the peer address
+  * @param state the audio state
+  */
+-static void btif_report_audio_state(const RawAddress& peer_address,
+-                                    btav_audio_state_t state) {
++static void btif_report_audio_state(const RawAddress& peer_address, btav_audio_state_t state,
++                                    const A2dpType local_a2dp_type) {
+   LOG_INFO("%s: peer_address=%s state=%d", __func__,
+            peer_address.ToString().c_str(), state);
+ 
++  if (btif_av_both_enable()) {
++    BtifAvPeer* peer = btif_av_find_peer(peer_address, local_a2dp_type);
++    if (peer->IsSink()) {
++      do_in_jni_thread(FROM_HERE,
++              base::BindOnce(btif_av_source.Callbacks()->audio_state_cb, peer_address, state));
++    } else if (peer->IsSource()) {
++      do_in_jni_thread(FROM_HERE,
++              base::BindOnce(btif_av_sink.Callbacks()->audio_state_cb, peer_address, state));
++    }
++    return;
++  }
++
+   if (btif_av_source.Enabled()) {
+     do_in_jni_thread(FROM_HERE,
+                      base::Bind(btif_av_source.Callbacks()->audio_state_cb,
+@@ -2486,7 +2789,7 @@ static void btif_av_query_mandatory_codec_priority(
+                      callbacks->mandatory_codec_preferred_cb(peer_address);
+     if (preferred) {
+       auto apply_priority = [](const RawAddress& peer_address, bool preferred) {
+-        BtifAvPeer* peer = btif_av_find_peer(peer_address);
++        BtifAvPeer* peer = btif_av_find_peer(peer_address, A2dpType::kSource);
+         if (peer == nullptr) {
+           BTIF_TRACE_WARNING(
+               "btif_av_query_mandatory_codec_priority: peer is null");
+@@ -2503,6 +2806,75 @@ static void btif_av_query_mandatory_codec_priority(
+   }
+ }
+ 
++
++static BtifAvPeer* btif_av_handle_both_peer(uint8_t peer_sep, const RawAddress& peer_address,
++                                            tBTA_AV_HNDL bta_handle) {
++  BtifAvPeer* peer = nullptr;
++
++  if (peer_address != RawAddress::kEmpty) {
++    if (btif_av_both_enable()) {
++      peer = btif_av_find_peer(peer_address, A2dpType::kUnknown);
++      /* if no this peer, default it's sink device */
++      if (peer == nullptr) {
++        if (peer_sep == AVDT_TSEP_SRC) {
++          BTIF_TRACE_VERBOSE("peer_sep(%hhu), create a new source peer", peer_sep);
++          peer = btif_av_sink.FindOrCreatePeer(peer_address, bta_handle);
++        } else if (peer_sep == AVDT_TSEP_SNK) {
++          BTIF_TRACE_VERBOSE("peer_sep(%hhu), create a new sink peer", peer_sep);
++          peer = btif_av_source.FindOrCreatePeer(peer_address, bta_handle);
++        } else {
++          if (btif_av_source.GetPeersCount() != 0) {
++            BTIF_TRACE_VERBOSE("peer_sep invalid, and already has sink peer, so try create a new sink peer");
++            peer = btif_av_source.FindOrCreatePeer(peer_address, bta_handle);
++          } else if (btif_av_sink.GetPeersCount() != 0) {
++            BTIF_TRACE_VERBOSE("peer_sep invalid, and already has source peer, so try create a new source peer");
++            peer = btif_av_sink.FindOrCreatePeer(peer_address, bta_handle);
++          } else {
++            BTIF_TRACE_VERBOSE("peer_sep invalid, and no active peer, so try create a new sink peer");
++            peer = btif_av_source.FindOrCreatePeer(peer_address, bta_handle);
++          }
++        }
++      } else if (peer->IsSource() && peer->IsConnected() && peer_sep == AVDT_TSEP_SNK) {
++        LOG_INFO("peer_sep(%u), but already has source peer, so try create a new sink peer", peer_sep);
++        peer = btif_av_source.FindOrCreatePeer(peer_address, bta_handle);
++      } else if (peer->IsSink() && peer->IsConnected() && peer_sep == AVDT_TSEP_SRC) {
++        LOG_INFO("peer_sep(%u), but already has sink peer, so try create a new source peer", peer_sep);
++        peer = btif_av_sink.FindOrCreatePeer(peer_address, bta_handle);
++      }
++    } else {
++      if (peer_sep == AVDT_TSEP_SNK) {
++        BTIF_TRACE_VERBOSE("peer_sep(%hhu), only init src create a new source peer", peer_sep);
++        peer = btif_av_source.FindOrCreatePeer(peer_address, bta_handle);
++      } else if (peer_sep == AVDT_TSEP_SRC) {
++        BTIF_TRACE_VERBOSE("peer_sep(%hhu), only init sink create a new source peer", peer_sep);
++        peer = btif_av_sink.FindOrCreatePeer(peer_address, bta_handle);
++      }
++    }
++    if (peer == NULL && bta_handle != 0) {
++      if (peer_sep == AVDT_TSEP_SNK) {
++        peer = btif_av_source.FindPeerByHandle(bta_handle);
++      } else if (peer_sep == AVDT_TSEP_SRC) {
++        peer = btif_av_sink.FindPeerByHandle(bta_handle);
++      }
++      BTIF_TRACE_VERBOSE("peer is check 3");
++    }
++  } else if (bta_handle != 0) {
++    if (peer_sep == AVDT_TSEP_INVALID) {
++      peer = btif_av_source.FindPeerByHandle(bta_handle);
++      /* if no this peer, default it's sink device */
++      if (peer == nullptr) {
++        peer = btif_av_sink.FindPeerByHandle(bta_handle);
++      }
++    } else if (peer_sep == AVDT_TSEP_SNK) {
++      peer = btif_av_source.FindPeerByHandle(bta_handle);
++    } else if (peer_sep == AVDT_TSEP_SRC) {
++      peer = btif_av_sink.FindPeerByHandle(bta_handle);
++    }
++  }
++  return peer;
++}
++
++
+ /**
+  * Process BTIF or BTA AV or BTA AVRCP events. The processing is done on the
+  * JNI thread.
+@@ -2524,17 +2896,26 @@ static void btif_av_handle_event(uint8_t peer_sep,
+   BtifAvPeer* peer = nullptr;
+ 
+   // Find the peer
+-  if (peer_address != RawAddress::kEmpty) {
+-    if (peer_sep == AVDT_TSEP_SNK) {
+-      peer = btif_av_source.FindOrCreatePeer(peer_address, bta_handle);
+-    } else if (peer_sep == AVDT_TSEP_SRC) {
+-      peer = btif_av_sink.FindOrCreatePeer(peer_address, bta_handle);
++  if (btif_av_src_sink_coexist_enabled()) {
++    peer = btif_av_handle_both_peer(peer_sep, peer_address, bta_handle);
++    tBTA_AV* p_data = reinterpret_cast<tBTA_AV*>(btif_av_event.Data());
++
++    if (btif_av_event.Event() == BTA_AV_START_EVT && !p_data->start.initiator) {
++      peer = btif_av_sink.FindPeer(btif_av_sink.ActivePeer());
+     }
+-  } else if (bta_handle != kBtaHandleUnknown) {
+-    if (peer_sep == AVDT_TSEP_SNK) {
+-      peer = btif_av_source.FindPeerByHandle(bta_handle);
+-    } else if (peer_sep == AVDT_TSEP_SRC) {
+-      peer = btif_av_sink.FindPeerByHandle(bta_handle);
++  } else {
++    if (peer_address != RawAddress::kEmpty) {
++      if (peer_sep == AVDT_TSEP_SNK) {
++        peer = btif_av_source.FindOrCreatePeer(peer_address, bta_handle);
++      } else if (peer_sep == AVDT_TSEP_SRC) {
++        peer = btif_av_sink.FindOrCreatePeer(peer_address, bta_handle);
++      }
++    } else if (bta_handle != kBtaHandleUnknown) {
++      if (peer_sep == AVDT_TSEP_SNK) {
++        peer = btif_av_source.FindPeerByHandle(bta_handle);
++      } else if (peer_sep == AVDT_TSEP_SRC) {
++        peer = btif_av_sink.FindPeerByHandle(bta_handle);
++      }
+     }
+   }
+   if (peer == nullptr) {
+@@ -2551,6 +2932,7 @@ static void btif_av_handle_event(uint8_t peer_sep,
+                                     btif_av_event.Data());
+ }
+ 
++
+ /**
+  * Process BTA AV or BTA AVRCP events. The processing is done on the JNI
+  * thread.
+@@ -2584,6 +2966,15 @@ static void btif_av_handle_bta_av_event(uint8_t peer_sep,
+       uint8_t peer_id = registr.app_id;  // The PeerId is used as AppId
+       LOG_DEBUG("Register bta_handle=0x%x app_id=%d", bta_handle,
+                 registr.app_id);
++      if (btif_av_src_sink_coexist_enabled()) {
++        if (peer_sep == AVDT_TSEP_INVALID) {
++          if (registr.peer_sep == AVDT_TSEP_SNK) {
++            peer_sep = AVDT_TSEP_SNK;
++          } else {
++            peer_sep = AVDT_TSEP_SRC;
++          }
++        }
++      }
+       if (peer_sep == AVDT_TSEP_SNK) {
+         btif_av_source.BtaHandleRegistered(peer_id, bta_handle);
+       } else if (peer_sep == AVDT_TSEP_SRC) {
+@@ -2651,7 +3042,27 @@ static void btif_av_handle_bta_av_event(uint8_t peer_sep,
+     case BTA_AV_REMOTE_RSP_EVT:
+     case BTA_AV_VENDOR_CMD_EVT:
+     case BTA_AV_VENDOR_RSP_EVT:
+-    case BTA_AV_META_MSG_EVT:
++    case BTA_AV_META_MSG_EVT: {
++      if (btif_av_src_sink_coexist_enabled()) {
++        if (peer_sep == AVDT_TSEP_INVALID) {
++          const tBTA_AV_REMOTE_CMD& rc_rmt_cmd = p_data->remote_cmd;
++          btif_rc_get_addr_by_handle(rc_rmt_cmd.rc_handle, peer_address);
++          if (peer_address == RawAddress::kEmpty) {
++            peer_address = btif_av_source.ActivePeer();
++            if (peer_address == RawAddress::kEmpty) {
++              peer_address = btif_av_sink.ActivePeer();
++            }
++          }
++        } else if (peer_sep == AVDT_TSEP_SNK) {
++          peer_address = btif_av_source.ActivePeer();
++        } else if (peer_sep == AVDT_TSEP_SRC) {
++          peer_address = btif_av_sink.ActivePeer();
++        }
++        break;
++      } else {
++        FALLTHROUGH_INTENDED;
++      }
++    }
+     case BTA_AV_OFFLOAD_START_RSP_EVT: {
+       // TODO: Might be wrong - this code will be removed once those
+       // events are received from the AVRCP module.
+@@ -2699,6 +3110,20 @@ static void btif_av_handle_bta_av_event(uint8_t peer_sep,
+   btif_av_handle_event(peer_sep, peer_address, bta_handle, btif_av_event);
+ }
+ 
++bool btif_av_both_enable(void) { return btif_av_sink.Enabled() && btif_av_source.Enabled(); }
++
++bool is_a2dp_source_property_enabled(void) {
++  return true;
++}
++
++bool is_a2dp_sink_property_enabled(void) {
++  return true;
++}
++
++bool btif_av_src_sink_coexist_enabled(void) {
++  return is_a2dp_sink_property_enabled() && is_a2dp_source_property_enabled();
++}
++
+ static void bta_av_source_callback(tBTA_AV_EVT event, tBTA_AV* p_data) {
+   BtifAvEvent btif_av_event(event, p_data, sizeof(tBTA_AV));
+   BTIF_TRACE_EVENT("%s: event=%s", __func__, btif_av_event.ToString().c_str());
+@@ -2715,6 +3140,22 @@ static void bta_av_sink_callback(tBTA_AV_EVT event, tBTA_AV* p_data) {
+                                AVDT_TSEP_SRC /* peer_sep */, btif_av_event));
+ }
+ 
++static void bta_av_event_callback(tBTA_AV_EVT event, tBTA_AV* p_data) {
++  if (btif_av_both_enable()) {
++    BtifAvEvent btif_av_event(event, p_data, sizeof(tBTA_AV));
++    do_in_main_thread(FROM_HERE,
++                      base::BindOnce(&btif_av_handle_bta_av_event, AVDT_TSEP_INVALID /* peer_sep */,
++                                     btif_av_event));
++    return;
++  }
++
++  if (btif_av_is_sink_enabled()) {
++    return bta_av_sink_callback(event, p_data);
++  }
++
++  return bta_av_source_callback(event, p_data);
++}
++
+ // TODO: All processing should be done on the JNI thread
+ static void bta_av_sink_media_callback(const RawAddress& peer_address,
+                                        tBTA_AV_EVT event,
+@@ -2727,12 +3168,9 @@ static void bta_av_sink_media_callback(const RawAddress& peer_address,
+     case BTA_AV_SINK_MEDIA_DATA_EVT: {
+       BtifAvPeer* peer = btif_av_sink_find_peer(peer_address);
+       if (peer != nullptr && peer->IsActivePeer()) {
+-        int state = peer->StateMachine().StateId();
+-        if ((state == BtifAvStateMachine::kStateStarted) ||
+-            (state == BtifAvStateMachine::kStateOpened)) {
+-          uint8_t queue_len = btif_a2dp_sink_enqueue_buf((BT_HDR*)p_data);
+-          BTIF_TRACE_DEBUG("%s: Packets in Sink queue %d", __func__, queue_len);
+-        }
++        // HARDCODED
++        uint8_t queue_len = btif_a2dp_sink_enqueue_buf((BT_HDR*)p_data);
++        BTIF_TRACE_DEBUG("%s: Packets in Sink queue %d", __func__, queue_len);
+       }
+       break;
+     }
+@@ -2803,6 +3241,16 @@ static bt_status_t connect_int(RawAddress* peer_address, uint16_t uuid) {
+   BTIF_TRACE_EVENT("%s: peer_address=%s uuid=0x%x", __func__,
+                    peer_address->ToString().c_str(), uuid);
+ 
++  if (btif_av_both_enable()) {
++    const RawAddress tmp = *peer_address;
++    if (uuid == UUID_SERVCLASS_AUDIO_SOURCE) {
++      btif_av_source_dispatch_sm_event(tmp, BTIF_AV_CONNECT_REQ_EVT);
++    } else if (uuid == UUID_SERVCLASS_AUDIO_SINK) {
++      btif_av_sink_dispatch_sm_event(tmp, BTIF_AV_CONNECT_REQ_EVT);
++    }
++    return BT_STATUS_SUCCESS;
++  }
++
+   auto connection_task = [](RawAddress* peer_address, uint16_t uuid) {
+     BtifAvPeer* peer = nullptr;
+     if (uuid == UUID_SERVCLASS_AUDIO_SOURCE) {
+@@ -2842,19 +3290,24 @@ static void set_active_peer_int(uint8_t peer_sep,
+                    (peer_sep == AVDT_TSEP_SRC) ? "Source" : "Sink", peer_sep,
+                    peer_address.ToString().c_str());
+   BtifAvPeer* peer = nullptr;
++
++  
++  // HARDCODED, removed active peer check
+   if (peer_sep == AVDT_TSEP_SNK) {
+-    if (!btif_av_source.SetActivePeer(peer_address,
+-                                      std::move(peer_ready_promise))) {
+-      BTIF_TRACE_ERROR("%s: Error setting %s as active Sink peer", __func__,
+-                       peer_address.ToString().c_str());
++    if (!btif_av_src_sink_coexist_enabled() ||
++        (btif_av_src_sink_coexist_enabled() && btif_av_both_enable())) {
++      if (!btif_av_source.SetActivePeer(peer_address, std::move(peer_ready_promise))) {
++        LOG_ERROR("Error setting %s as active Sink peer", peer_address.ToString().c_str());
++      }
+     }
+     return;
+   }
+   if (peer_sep == AVDT_TSEP_SRC) {
+-    if (!btif_av_sink.SetActivePeer(peer_address,
+-                                    std::move(peer_ready_promise))) {
+-      BTIF_TRACE_ERROR("%s: Error setting %s as active Source peer", __func__,
+-                       peer_address.ToString().c_str());
++    if (!btif_av_src_sink_coexist_enabled() ||
++        (btif_av_src_sink_coexist_enabled() && btif_av_both_enable())) {
++      if (!btif_av_sink.SetActivePeer(peer_address, std::move(peer_ready_promise))) {
++        LOG_ERROR("Error setting %s as active Source peer", peer_address.ToString().c_str());
++      }
+     }
+     return;
+   }
+@@ -3023,6 +3476,35 @@ static void cleanup_sink(void) {
+                                           base::Unretained(&btif_av_sink)));
+ }
+ 
++bt_status_t btif_av_source_disconnect(const RawAddress& peer_address) {
++  LOG_INFO("peer=%s", peer_address.ToString().c_str());
++
++  if (!btif_av_source.Enabled()) {
++    LOG_WARN("BTIF AV Source is not enabled");
++    return BT_STATUS_NOT_READY;
++  }
++
++  BtifAvEvent btif_av_event(BTIF_AV_DISCONNECT_REQ_EVT, &peer_address, sizeof(peer_address));
++  return do_in_main_thread(FROM_HERE, base::BindOnce(&btif_av_handle_event,
++                                          AVDT_TSEP_SNK,  // peer_sep
++                                          peer_address, kBtaHandleUnknown, btif_av_event));
++}
++
++bt_status_t btif_av_sink_disconnect(const RawAddress& peer_address) {
++  LOG_INFO("peer=%s", peer_address.ToString().c_str());
++
++  if (!btif_av_sink.Enabled()) {
++    LOG_WARN("BTIF AV Sink is not enabled");
++    return BT_STATUS_NOT_READY;
++  }
++
++  BtifAvEvent btif_av_event(BTIF_AV_DISCONNECT_REQ_EVT, &peer_address, sizeof(peer_address));
++  return do_in_main_thread(FROM_HERE, base::BindOnce(&btif_av_handle_event,
++                                          AVDT_TSEP_SRC,  // peer_sep
++                                          peer_address, kBtaHandleUnknown, btif_av_event));
++}
++
++
+ static const btav_source_interface_t bt_av_src_interface = {
+     sizeof(btav_source_interface_t),
+     init_src,
+@@ -3049,6 +3531,8 @@ RawAddress btif_av_source_active_peer(void) {
+ }
+ RawAddress btif_av_sink_active_peer(void) { return btif_av_sink.ActivePeer(); }
+ 
++bool btif_av_is_source_enabled(void) { return btif_av_source.Enabled(); }
++
+ bool btif_av_is_sink_enabled(void) { return btif_av_sink.Enabled(); }
+ 
+ void btif_av_stream_start(void) {
+@@ -3205,7 +3689,14 @@ bt_status_t btif_av_source_execute_service(bool enable) {
+ #if (AVRC_ADV_CTRL_INCLUDED == TRUE)
+     features |= BTA_AV_FEAT_RCCT | BTA_AV_FEAT_ADV_CTRL | BTA_AV_FEAT_BROWSE;
+ #endif
+-    BTA_AvEnable(features, bta_av_source_callback);
++
++    if (btif_av_src_sink_coexist_enabled()) {
++      features |= BTA_AV_FEAT_SRC;
++      BTA_AvEnable(features, bta_av_event_callback);
++    } else {
++      BTA_AvEnable(features, bta_av_source_callback);
++    }
++
+     btif_av_source.RegisterAllBtaHandles();
+     return BT_STATUS_SUCCESS;
+   }
+@@ -3233,7 +3724,11 @@ bt_status_t btif_av_sink_execute_service(bool enable) {
+       features |= BTA_AV_FEAT_DELAY_RPT;
+     }
+ 
+-    BTA_AvEnable(features, bta_av_sink_callback);
++    if (btif_av_src_sink_coexist_enabled()) {
++      BTA_AvEnable(features, bta_av_event_callback);
++    } else {
++      BTA_AvEnable(features, bta_av_sink_callback);
++    }
+     btif_av_sink.RegisterAllBtaHandles();
+     return BT_STATUS_SUCCESS;
+   }
+@@ -3299,8 +3794,8 @@ void btif_av_clear_remote_suspend_flag(void) {
+   do_in_main_thread(FROM_HERE, base::Bind(clear_remote_suspend_flag));
+ }
+ 
+-bool btif_av_is_peer_edr(const RawAddress& peer_address) {
+-  BtifAvPeer* peer = btif_av_find_peer(peer_address);
++bool btif_av_is_peer_edr(const RawAddress& peer_address, const A2dpType local_a2dp_type) {
++  BtifAvPeer* peer = btif_av_find_peer(peer_address, local_a2dp_type);
+   if (peer == nullptr) {
+     BTIF_TRACE_WARNING("%s: No peer found for peer_address=%s", __func__,
+                        peer_address.ToString().c_str());
+@@ -3318,8 +3813,8 @@ bool btif_av_is_peer_edr(const RawAddress& peer_address) {
+   return is_edr;
+ }
+ 
+-bool btif_av_peer_supports_3mbps(const RawAddress& peer_address) {
+-  BtifAvPeer* peer = btif_av_find_peer(peer_address);
++bool btif_av_peer_supports_3mbps(const RawAddress& peer_address, const A2dpType local_a2dp_type) {
++  BtifAvPeer* peer = btif_av_find_peer(peer_address, local_a2dp_type);
+   if (peer == nullptr) {
+     BTIF_TRACE_WARNING("%s: No peer found for peer_address=%s", __func__,
+                        peer_address.ToString().c_str());
+@@ -3332,9 +3827,9 @@ bool btif_av_peer_supports_3mbps(const RawAddress& peer_address) {
+                    peer_address.ToString().c_str(), is_connected, is3mbps);
+   return (is_connected && is3mbps);
+ }
+-
+-bool btif_av_peer_prefers_mandatory_codec(const RawAddress& peer_address) {
+-  BtifAvPeer* peer = btif_av_find_peer(peer_address);
++bool btif_av_peer_prefers_mandatory_codec(const RawAddress& peer_address,
++                                          const A2dpType local_a2dp_type) {
++  BtifAvPeer* peer = btif_av_find_peer(peer_address, local_a2dp_type);
+   if (peer == nullptr) {
+     BTIF_TRACE_WARNING("%s: No peer found for peer_address=%s", __func__,
+                        peer_address.ToString().c_str());
+@@ -3343,11 +3838,24 @@ bool btif_av_peer_prefers_mandatory_codec(const RawAddress& peer_address) {
+   return peer->IsMandatoryCodecPreferred();
+ }
+ 
+-void btif_av_acl_disconnected(const RawAddress& peer_address) {
++void btif_av_acl_disconnected(const RawAddress& peer_address, const A2dpType local_a2dp_type) {
+   // Inform the application that ACL is disconnected and move to idle state
+   LOG_INFO("%s: Peer %s : ACL Disconnected", __func__,
+            peer_address.ToString().c_str());
+ 
++    // Inform the application that ACL is disconnected and move to idle state
++  if (btif_av_both_enable()) {
++    BtifAvPeer* peer = btif_av_find_peer(peer_address, local_a2dp_type);
++    if (peer != nullptr) {
++      if (peer->IsSource()) {
++        btif_av_sink_dispatch_sm_event(peer_address, BTIF_AV_ACL_DISCONNECTED);
++      } else {
++        btif_av_source_dispatch_sm_event(peer_address, BTIF_AV_ACL_DISCONNECTED);
++      }
++    }
++    return;
++  }
++
+   if (btif_av_source.Enabled()) {
+     btif_av_source_dispatch_sm_event(peer_address, BTIF_AV_ACL_DISCONNECTED);
+   } else if (btif_av_sink.Enabled()) {
+@@ -3432,9 +3940,10 @@ void btif_debug_av_dump(int fd) {
+   btif_debug_av_sink_dump(fd);
+ }
+ 
+-void btif_av_set_audio_delay(const RawAddress& peer_address, uint16_t delay) {
++void btif_av_set_audio_delay(const RawAddress& peer_address, uint16_t delay,
++                             const A2dpType local_a2dp_type) {
+   btif_a2dp_control_set_audio_delay(delay);
+-  BtifAvPeer* peer = btif_av_find_peer(peer_address);
++  BtifAvPeer* peer = btif_av_find_peer(peer_address, local_a2dp_type);
+   if (peer != nullptr && peer->IsSink()) {
+     peer->SetDelayReport(delay);
+     if (peer->IsActivePeer()) {
+@@ -3476,3 +3985,59 @@ bool btif_av_is_peer_silenced(const RawAddress& peer_address) {
+ void btif_av_set_dynamic_audio_buffer_size(uint8_t dynamic_audio_buffer_size) {
+   btif_a2dp_source_set_dynamic_audio_buffer_size(dynamic_audio_buffer_size);
+ }
++
++bool btif_av_is_connected_addr(const RawAddress& peer_address, const A2dpType local_a2dp_type) {
++  BtifAvPeer* peer = btif_av_find_peer(peer_address, local_a2dp_type);
++  if (peer == nullptr) {
++    LOG_WARN("No active peer found");
++    return false;
++  }
++
++  bool connected = peer->IsConnected();
++  BTIF_TRACE_VERBOSE("active_peer=%s connected=%d", peer->PeerAddress().ToString().c_str(), connected);
++  return connected;
++}
++
++bool btif_av_peer_is_connected_sink(const RawAddress& peer_address) {
++  BtifAvPeer* peer = btif_av_source_find_peer(peer_address);
++  if (peer == nullptr) {
++    LOG_WARN("No active peer found");
++    return false;
++  }
++
++  bool connected = peer->IsConnected();
++  BTIF_TRACE_VERBOSE("active_peer=%s connected=%d", peer->PeerAddress().ToString().c_str(), connected);
++  return connected;
++}
++
++bool btif_av_peer_is_connected_source(const RawAddress& peer_address) {
++  BtifAvPeer* peer = btif_av_sink_find_peer(peer_address);
++  if (peer == nullptr) {
++    LOG_WARN("No active peer found");
++    return false;
++  }
++
++  bool connected = peer->IsConnected();
++  BTIF_TRACE_VERBOSE("active_peer=%s connected=%d", peer->PeerAddress().ToString().c_str(), connected);
++  return connected;
++}
++
++bool btif_av_peer_is_sink(const RawAddress& peer_address) {
++  BtifAvPeer* peer = btif_av_source_find_peer(peer_address);
++  if (peer == nullptr) {
++    LOG_WARN("No active peer found");
++    return false;
++  }
++
++  return true;
++}
++
++bool btif_av_peer_is_source(const RawAddress& peer_address) {
++  BtifAvPeer* peer = btif_av_sink_find_peer(peer_address);
++  if (peer == nullptr) {
++    LOG_WARN("No active peer found");
++    return false;
++  }
++
++  return true;
++}
+\ No newline at end of file
+diff --git a/btif/src/btif_dm.cc b/btif/src/btif_dm.cc
+index e55a5631c..03ac9c150 100644
+--- a/btif/src/btif_dm.cc
++++ b/btif/src/btif_dm.cc
+@@ -1558,7 +1558,9 @@ static void btif_dm_upstreams_evt(uint16_t event, char* p_param) {
+       bd_addr = p_data->link_down.bd_addr;
+       btm_set_bond_type_dev(p_data->link_down.bd_addr,
+                             tBTM_SEC_DEV_REC::BOND_TYPE_UNKNOWN);
+-      btif_av_acl_disconnected(bd_addr);
++      // HARDCODED
++      btif_av_acl_disconnected(bd_addr, A2dpType::kSource);
++      btif_av_acl_disconnected(bd_addr, A2dpType::kSink);
+       invoke_acl_state_changed_cb(BT_STATUS_SUCCESS, bd_addr,
+                                   BT_ACL_STATE_DISCONNECTED,
+                                   static_cast<bt_hci_error_code_t>(btm_get_acl_disc_reason_code()));
+diff --git a/btif/src/btif_rc.cc b/btif/src/btif_rc.cc
+index 31a0cb98e..f787a6362 100644
+--- a/btif/src/btif_rc.cc
++++ b/btif/src/btif_rc.cc
+@@ -203,8 +203,15 @@ typedef struct {
+   uint64_t rc_playing_uid;
+   bool rc_procedure_complete;
+   rc_transaction_set_t transaction_set;
++  tBTA_AV_FEAT peer_ct_features;
++  tBTA_AV_FEAT peer_tg_features;
++  uint8_t launch_cmd_pending; /* true: getcap/regvolume */
+ } btif_rc_device_cb_t;
+ 
++#define RC_PENDING_ACT_GET_CAP (1 << 0)
++#define RC_PENDING_ACT_REG_VOL (1 << 1)
++#define RC_PENDING_ACT_REPORT_CONN (1 << 2)
++
+ typedef struct {
+   std::mutex lock;
+   btif_rc_device_cb_t rc_multi_cb[BTIF_RC_NUM_CONN];
+@@ -385,6 +392,22 @@ static const uint8_t media_attr_list_no_cover_art_size =
+  *****************************************************************************/
+ extern bool check_cod(const RawAddress& remote_bdaddr, uint32_t cod);
+ 
++extern void btif_rc_get_addr_by_handle(uint8_t handle, RawAddress& rc_addr) {
++  // log::verbose("handle: 0x{:x}", handle);
++  for (int idx = 0; idx < BTIF_RC_NUM_CONN; idx++) {
++    if ((btif_rc_cb.rc_multi_cb[idx].rc_state != BTRC_CONNECTION_STATE_DISCONNECTED) &&
++        (btif_rc_cb.rc_multi_cb[idx].rc_handle == handle)) {
++      // log::verbose("btif_rc_cb.rc_multi_cb[idx].rc_handle: 0x{:x}",
++      //              btif_rc_cb.rc_multi_cb[idx].rc_handle);
++      rc_addr = btif_rc_cb.rc_multi_cb[idx].rc_addr;
++      return;
++    }
++  }
++  //log::error("returning NULL");
++  rc_addr = RawAddress::kEmpty;
++  return;
++}
++
+ /*****************************************************************************
+  *  Functions
+  *****************************************************************************/
+@@ -514,7 +537,75 @@ void fill_avrc_attr_entry(tAVRC_ATTR_ENTRY* attr_vals, int num_attrs,
+ 
+ void rc_cleanup_sent_cmd(void* p_data) { BTIF_TRACE_DEBUG("%s: ", __func__); }
+ 
++
++void handle_rc_ctrl_features_all(btif_rc_device_cb_t* p_dev) {
++  if (!(p_dev->peer_tg_features & BTA_AV_FEAT_RCTG) &&
++      (!(p_dev->peer_tg_features & BTA_AV_FEAT_RCCT) ||
++       !(p_dev->peer_tg_features & BTA_AV_FEAT_ADV_CTRL))) {
++    return;
++  }
++
++  int rc_features = 0;
++
++  //log::verbose(
++  //        "peer_tg_features: 0x{:x}, rc_features_processed={}, connected={}, "
++  //        "peer_is_src:{}",
++  //        p_dev->peer_tg_features, p_dev->rc_features_processed,
++  //        btif_av_is_connected_addr(p_dev->rc_addr, A2dpType::kSink),
++  //        btif_av_peer_is_source(p_dev->rc_addr));
++
++  if ((p_dev->peer_tg_features & BTA_AV_FEAT_ADV_CTRL) &&
++      (p_dev->peer_tg_features & BTA_AV_FEAT_RCCT)) {
++    rc_features |= BTRC_FEAT_ABSOLUTE_VOLUME;
++  }
++
++  if ((p_dev->peer_tg_features & BTA_AV_FEAT_METADATA) &&
++      (p_dev->peer_tg_features & BTA_AV_FEAT_VENDOR) && (p_dev->rc_features_processed != true)) {
++    rc_features |= BTRC_FEAT_METADATA;
++
++    /* Mark rc features processed to avoid repeating
++     * the AVRCP procedure every time on receiving this
++     * update.
++     */
++    p_dev->rc_features_processed = true;
++  }
++
++  if (btif_av_is_connected_addr(p_dev->rc_addr, A2dpType::kSink)) {
++    if (btif_av_peer_is_source(p_dev->rc_addr)) {
++      p_dev->rc_features = p_dev->peer_tg_features;
++      if ((p_dev->peer_tg_features & BTA_AV_FEAT_METADATA) &&
++          (p_dev->peer_tg_features & BTA_AV_FEAT_VENDOR)) {
++        getcapabilities_cmd(AVRC_CAP_COMPANY_ID, p_dev);
++      }
++    }
++  } else {
++    //log::verbose("{} is not connected, pending", p_dev->rc_addr);
++    p_dev->launch_cmd_pending |= (RC_PENDING_ACT_GET_CAP | RC_PENDING_ACT_REG_VOL);
++  }
++
++  /* Add browsing feature capability */
++  if (p_dev->peer_tg_features & BTA_AV_FEAT_BROWSE) {
++    rc_features |= BTRC_FEAT_BROWSE;
++  }
++
++  /* Add cover art feature capability */
++  if (p_dev->peer_tg_features & BTA_AV_FEAT_COVER_ARTWORK) {
++    rc_features |= BTRC_FEAT_COVER_ARTWORK;
++  }
++
++  if (bt_rc_ctrl_callbacks != NULL) {
++    //log::verbose("Update rc features to CTRL: {}", rc_features);
++    do_in_jni_thread(
++            base::BindOnce(bt_rc_ctrl_callbacks->getrcfeatures_cb, p_dev->rc_addr, rc_features));
++  }
++}
++
+ void handle_rc_ctrl_features(btif_rc_device_cb_t* p_dev) {
++  if (btif_av_src_sink_coexist_enabled() && btif_av_both_enable()) {
++    handle_rc_ctrl_features_all(p_dev);
++    return;
++  }
++
+   if (!(p_dev->rc_features & BTA_AV_FEAT_RCTG) &&
+       (!(p_dev->rc_features & BTA_AV_FEAT_RCCT) ||
+        !(p_dev->rc_features & BTA_AV_FEAT_ADV_CTRL))) {
+@@ -559,6 +650,43 @@ void handle_rc_ctrl_features(btif_rc_device_cb_t* p_dev) {
+                                          p_dev->rc_addr, rc_features));
+ }
+ 
++void btif_rc_check_pending_cmd(const RawAddress& peer_address) {
++  btif_rc_device_cb_t* p_dev = NULL;
++  p_dev = btif_rc_get_device_by_bda(peer_address);
++  if (p_dev == NULL) {
++    //log::error("p_dev NULL");
++    return;
++  }
++
++  //log::verbose(
++  //        "launch_cmd_pending={}, rc_connected={}, peer_ct_features=0x{:x}, "
++  //        "peer_tg_features=0x{:x}",
++  //        p_dev->launch_cmd_pending, p_dev->rc_connected, p_dev->peer_ct_features,
++  //        p_dev->peer_tg_features);
++  if (p_dev->launch_cmd_pending && p_dev->rc_connected) {
++    if ((p_dev->launch_cmd_pending & RC_PENDING_ACT_REG_VOL) &&
++        btif_av_peer_is_sink(p_dev->rc_addr)) {
++          // HARDCODED
++      //if (bluetooth::avrcp::AvrcpService::Get() != nullptr) {
++      //  bluetooth::avrcp::AvrcpService::Get()->RegisterVolChanged(peer_address);
++      //}
++    }
++    if ((p_dev->launch_cmd_pending & RC_PENDING_ACT_GET_CAP) &&
++        btif_av_peer_is_source(p_dev->rc_addr)) {
++      p_dev->rc_features = p_dev->peer_tg_features;
++      getcapabilities_cmd(AVRC_CAP_COMPANY_ID, p_dev);
++    }
++    if ((p_dev->launch_cmd_pending & RC_PENDING_ACT_REPORT_CONN) &&
++        btif_av_peer_is_source(p_dev->rc_addr)) {
++      if (bt_rc_ctrl_callbacks != NULL) {
++        do_in_jni_thread(base::BindOnce(bt_rc_ctrl_callbacks->connection_state_cb, true, false,
++                                        p_dev->rc_addr));
++      }
++    }
++  }
++  p_dev->launch_cmd_pending = 0;
++}
++
+ void handle_rc_ctrl_psm(btif_rc_device_cb_t* p_dev) {
+   uint16_t cover_art_psm = p_dev->rc_cover_art_psm;
+   BTIF_TRACE_DEBUG("%s: Update rc cover art psm to CTRL: %d", __func__,
+@@ -663,9 +791,24 @@ void handle_rc_browse_connect(tBTA_AV_RC_BROWSE_OPEN* p_rc_br_open) {
+    * probably not preferred anyways. */
+   if (p_rc_br_open->status == BTA_AV_SUCCESS) {
+     p_dev->br_connected = true;
+-    do_in_jni_thread(FROM_HERE,
+-                     base::Bind(bt_rc_ctrl_callbacks->connection_state_cb, true,
+-                                true, p_dev->rc_addr));
++    if (btif_av_src_sink_coexist_enabled()) {
++      if (btif_av_peer_is_connected_source(p_dev->rc_addr)) {
++        if (bt_rc_ctrl_callbacks != NULL) {
++          do_in_jni_thread(base::BindOnce(bt_rc_ctrl_callbacks->connection_state_cb, true, true,
++                                          p_dev->rc_addr));
++        }
++      } else {
++        p_dev->launch_cmd_pending |= RC_PENDING_ACT_REPORT_CONN;
++        //log::verbose("pending rc browse connection event");
++      }
++    } else {
++      if (bt_rc_ctrl_callbacks != NULL) {
++        do_in_jni_thread(base::BindOnce(bt_rc_ctrl_callbacks->connection_state_cb, true, true,
++                                        p_dev->rc_addr));
++      } else {
++        //log::warn("bt_rc_ctrl_callbacks is null.");
++      }
++    }
+   }
+ }
+ 
+@@ -726,6 +869,12 @@ void handle_rc_connect(tBTA_AV_RC_OPEN* p_rc_open) {
+   }
+ 
+   p_dev->rc_playing_uid = RC_INVALID_TRACK_ID;
++  if (btif_av_src_sink_coexist_enabled() && !btif_av_peer_is_connected_source(p_dev->rc_addr)) {
++    p_dev->launch_cmd_pending |= RC_PENDING_ACT_REPORT_CONN;
++    //log::verbose("pending rc connection event");
++    return;
++  }
++
+   if (bt_rc_ctrl_callbacks != NULL) {
+     do_in_jni_thread(FROM_HERE,
+                      base::Bind(bt_rc_ctrl_callbacks->connection_state_cb, true,
+@@ -1009,6 +1158,14 @@ void handle_rc_metamsg_cmd(tBTA_AV_META_MSG* pmeta_msg) {
+           pmeta_msg->code);
+       p_dev->rc_notif[event_id - 1].bNotify = true;
+       p_dev->rc_notif[event_id - 1].label = pmeta_msg->label;
++      if (btif_av_both_enable() && event_id == AVRC_EVT_VOLUME_CHANGE) {
++        return;
++      }
++    }
++
++    /* this is sink(tg) feature, so it should not handle here */
++    if (btif_av_both_enable() && avrc_command.cmd.pdu == AVRC_PDU_SET_ABSOLUTE_VOLUME) {
++      return;
+     }
+ 
+     BTIF_TRACE_EVENT("%s: Passing received metamsg command to app. pdu: %s",
+@@ -1087,6 +1244,15 @@ void btif_rc_handler(tBTA_AV_EVT event, tBTA_AV* p_data) {
+         break;
+       }
+ 
++      //log::verbose("peer_ct_features:0x{:x}, peer_tg_features=0x{:x}",
++      //             p_data->rc_feat.peer_ct_features, p_data->rc_feat.peer_tg_features);
++      if (btif_av_src_sink_coexist_enabled() &&
++          (p_dev->peer_ct_features == p_data->rc_feat.peer_ct_features) &&
++          (p_dev->peer_tg_features == p_data->rc_feat.peer_tg_features)) {
++        //log::error("do SDP twice, no need callback rc_feature to framework again");
++        break;
++      }
++
+       p_dev->rc_features = p_data->rc_feat.peer_features;
+       if (bt_rc_callbacks != NULL) {
+         handle_rc_features(p_dev);
+@@ -3247,6 +3413,11 @@ static void handle_notification_response(tBTA_AV_META_MSG* pmeta_msg,
+     return;
+   }
+ 
++  if (btif_av_src_sink_coexist_enabled() && p_rsp->event_id == AVRC_EVT_VOLUME_CHANGE) {
++    //log::error("legacy TG don't handle absolute volume change. leave it to new avrcp");
++    return;
++  }
++
+   const uint32_t* attr_list = get_requested_attributes_list(p_dev);
+   const uint8_t attr_list_size = get_requested_attributes_list_size(p_dev);
+ 
+@@ -4466,6 +4637,14 @@ static void handle_avk_rc_metamsg_cmd(tBTA_AV_META_MSG* pmeta_msg) {
+       BTIF_TRACE_WARNING(
+           "%s: Error in parsing received metamsg command. status: 0x%02x",
+           __func__, status);
++      if (true == btif_av_both_enable()) {
++        if (AVRC_PDU_GET_CAPABILITIES == avrc_cmd.pdu ||
++            AVRC_PDU_GET_ELEMENT_ATTR == avrc_cmd.pdu || AVRC_PDU_GET_PLAY_STATUS == avrc_cmd.pdu ||
++            AVRC_PDU_GET_FOLDER_ITEMS == avrc_cmd.pdu ||
++            AVRC_PDU_GET_ITEM_ATTRIBUTES == avrc_cmd.pdu) {
++          return;
++        }
++      }
+       send_reject_response(pmeta_msg->rc_handle, pmeta_msg->label, avrc_cmd.pdu,
+                            status, pmeta_msg->p_msg->hdr.opcode);
+     } else {
+diff --git a/conf/bt_stack.conf b/conf/bt_stack.conf
+index d1e775640..2064600d6 100644
+--- a/conf/bt_stack.conf
++++ b/conf/bt_stack.conf
+@@ -16,15 +16,15 @@ TRC_L2CAP=2
+ TRC_RFCOMM=2
+ TRC_OBEX=2
+ TRC_AVCT=2
+-TRC_AVDT=2
+-TRC_AVRC=2
+-TRC_AVDT_SCB=2
+-TRC_AVDT_CCB=2
+-TRC_A2D=2
++TRC_AVDT=6
++TRC_AVRC=6
++TRC_AVDT_SCB=6
++TRC_AVDT_CCB=6
++TRC_A2D=6
+ TRC_SDP=2
+ TRC_SMP=2
+-TRC_BTAPP=2
+-TRC_BTIF=2
++TRC_BTAPP=6
++TRC_BTIF=6
+ TRC_BNEP=2
+ TRC_PAN=2
+ TRC_HID_HOST=2
+diff --git a/include/hardware/bt_av.h b/include/hardware/bt_av.h
+index 8ac33f0ff..b1d847b19 100644
+--- a/include/hardware/bt_av.h
++++ b/include/hardware/bt_av.h
+@@ -258,11 +258,18 @@ typedef struct {
+   uint8_t cp_header;
+ } btav_a2dp_scmst_info_t;
+ 
++typedef struct {
++  bt_status_t status;
++  uint8_t error_code;
++  std::optional<std::string> error_msg;
++} btav_error_t;
++
+ /** Callback for connection state change.
+  *  state will have one of the values from btav_connection_state_t
+  */
+ typedef void (*btav_connection_state_callback)(const RawAddress& bd_addr,
+-                                               btav_connection_state_t state);
++                                               btav_connection_state_t state,
++                                              const btav_error_t& error);
+ 
+ /** Callback for audiopath state change.
+  *  state will have one of the values from btav_audio_state_t
+diff --git a/internal_include/bt_target.h b/internal_include/bt_target.h
+index 8f9e0fbd5..70a3adf1a 100644
+--- a/internal_include/bt_target.h
++++ b/internal_include/bt_target.h
+@@ -76,7 +76,7 @@
+ #endif
+ 
+ #ifndef BTA_AV_SINK_INCLUDED
+-#define BTA_AV_SINK_INCLUDED TRUE
++#define BTA_AV_SINK_INCLUDED FALSE
+ #endif
+ 
+ #ifndef BTA_DISABLE_DELAY
+@@ -819,7 +819,7 @@
+ 
+ /* Number of simultaneous stream endpoints. */
+ #ifndef AVDT_NUM_SEPS
+-#define AVDT_NUM_SEPS 6
++#define AVDT_NUM_SEPS 12
+ #endif
+ 
+ /* Number of transport channels setup by AVDT for all media streams */
+diff --git a/internal_include/bt_trace.h b/internal_include/bt_trace.h
+index 50681ae24..234fcb313 100644
+--- a/internal_include/bt_trace.h
++++ b/internal_include/bt_trace.h
+@@ -625,93 +625,72 @@ static const char BTE_LOGMSG_MODULE[] = "bte_logmsg_module";
+   }
+ 
+ extern uint8_t btif_trace_level;
+-
+-/* define traces for application */
+-#define BTIF_TRACE_ERROR(...)                                         \
+-  {                                                                   \
+-    if (btif_trace_level >= BT_TRACE_LEVEL_ERROR)                     \
+-      LogMsg(TRACE_CTRL_GENERAL | TRACE_LAYER_NONE | TRACE_ORG_APPL | \
+-                 TRACE_TYPE_ERROR,                                    \
+-             ##__VA_ARGS__);                                          \
+-  }
+-#define BTIF_TRACE_WARNING(...)                                       \
+-  {                                                                   \
+-    if (btif_trace_level >= BT_TRACE_LEVEL_WARNING)                   \
+-      LogMsg(TRACE_CTRL_GENERAL | TRACE_LAYER_NONE | TRACE_ORG_APPL | \
+-                 TRACE_TYPE_WARNING,                                  \
+-             ##__VA_ARGS__);                                          \
+-  }
+-#define BTIF_TRACE_API(...)                                           \
+-  {                                                                   \
+-    if (btif_trace_level >= BT_TRACE_LEVEL_API)                       \
+-      LogMsg(TRACE_CTRL_GENERAL | TRACE_LAYER_NONE | TRACE_ORG_APPL | \
+-                 TRACE_TYPE_API,                                      \
+-             ##__VA_ARGS__);                                          \
+-  }
+-#define BTIF_TRACE_EVENT(...)                                         \
+-  {                                                                   \
+-    if (btif_trace_level >= BT_TRACE_LEVEL_EVENT)                     \
+-      LogMsg(TRACE_CTRL_GENERAL | TRACE_LAYER_NONE | TRACE_ORG_APPL | \
+-                 TRACE_TYPE_EVENT,                                    \
+-             ##__VA_ARGS__);                                          \
+-  }
+-#define BTIF_TRACE_DEBUG(...)                                         \
+-  {                                                                   \
+-    if (btif_trace_level >= BT_TRACE_LEVEL_DEBUG)                     \
+-      LogMsg(TRACE_CTRL_GENERAL | TRACE_LAYER_NONE | TRACE_ORG_APPL | \
+-                 TRACE_TYPE_DEBUG,                                    \
+-             ##__VA_ARGS__);                                          \
+-  }
+-#define BTIF_TRACE_VERBOSE(...)                                       \
+-  {                                                                   \
+-    if (btif_trace_level >= BT_TRACE_LEVEL_VERBOSE)                   \
+-      LogMsg(TRACE_CTRL_GENERAL | TRACE_LAYER_NONE | TRACE_ORG_APPL | \
+-                 TRACE_TYPE_DEBUG,                                    \
+-             ##__VA_ARGS__);                                          \
+-  }
+-
+-/* define traces for application */
+-#define APPL_TRACE_ERROR(...)                                         \
+-  {                                                                   \
+-    if (appl_trace_level >= BT_TRACE_LEVEL_ERROR)                     \
+-      LogMsg(TRACE_CTRL_GENERAL | TRACE_LAYER_NONE | TRACE_ORG_APPL | \
+-                 TRACE_TYPE_ERROR,                                    \
+-             ##__VA_ARGS__);                                          \
+-  }
+-#define APPL_TRACE_WARNING(...)                                       \
+-  {                                                                   \
+-    if (appl_trace_level >= BT_TRACE_LEVEL_WARNING)                   \
+-      LogMsg(TRACE_CTRL_GENERAL | TRACE_LAYER_NONE | TRACE_ORG_APPL | \
+-                 TRACE_TYPE_WARNING,                                  \
+-             ##__VA_ARGS__);                                          \
+-  }
+-#define APPL_TRACE_API(...)                                           \
+-  {                                                                   \
+-    if (appl_trace_level >= BT_TRACE_LEVEL_API)                       \
+-      LogMsg(TRACE_CTRL_GENERAL | TRACE_LAYER_NONE | TRACE_ORG_APPL | \
+-                 TRACE_TYPE_API,                                      \
+-             ##__VA_ARGS__);                                          \
+-  }
+-#define APPL_TRACE_EVENT(...)                                         \
+-  {                                                                   \
+-    if (appl_trace_level >= BT_TRACE_LEVEL_EVENT)                     \
+-      LogMsg(TRACE_CTRL_GENERAL | TRACE_LAYER_NONE | TRACE_ORG_APPL | \
+-                 TRACE_TYPE_EVENT,                                    \
+-             ##__VA_ARGS__);                                          \
+-  }
+-#define APPL_TRACE_DEBUG(...)                                         \
+-  {                                                                   \
+-    if (appl_trace_level >= BT_TRACE_LEVEL_DEBUG)                     \
+-      LogMsg(TRACE_CTRL_GENERAL | TRACE_LAYER_NONE | TRACE_ORG_APPL | \
+-                 TRACE_TYPE_DEBUG,                                    \
+-             ##__VA_ARGS__);                                          \
+-  }
+-#define APPL_TRACE_VERBOSE(...)                                       \
+-  {                                                                   \
+-    if (appl_trace_level >= BT_TRACE_LEVEL_VERBOSE)                   \
+-      LogMsg(TRACE_CTRL_GENERAL | TRACE_LAYER_NONE | TRACE_ORG_APPL | \
+-                 TRACE_TYPE_DEBUG,                                    \
+-             ##__VA_ARGS__);                                          \
++/* Application-layer variant of BT_TRACE that preserves TRACE_ORG_APPL */
++#define BT_TRACE_APPL(l, t, ...) \
++  LogMsg((TRACE_CTRL_GENERAL | (l) | TRACE_ORG_APPL | (t)), ##__VA_ARGS__)
++
++/* Define tracing for application (APPL) */
++#define APPL_TRACE_ERROR(...)                                              \
++  {                                                                        \
++    if (appl_trace_level >= BT_TRACE_LEVEL_ERROR)                          \
++      BT_TRACE_APPL(TRACE_LAYER_NONE, TRACE_TYPE_ERROR, ##__VA_ARGS__);    \
++  }
++#define APPL_TRACE_WARNING(...)                                            \
++  {                                                                        \
++    if (appl_trace_level >= BT_TRACE_LEVEL_WARNING)                        \
++      BT_TRACE_APPL(TRACE_LAYER_NONE, TRACE_TYPE_WARNING, ##__VA_ARGS__);  \
++  }
++#define APPL_TRACE_API(...)                                                \
++  {                                                                        \
++    if (appl_trace_level >= BT_TRACE_LEVEL_API)                            \
++      BT_TRACE_APPL(TRACE_LAYER_NONE, TRACE_TYPE_API, ##__VA_ARGS__);      \
++  }
++#define APPL_TRACE_EVENT(...)                                              \
++  {                                                                        \
++    if (appl_trace_level >= BT_TRACE_LEVEL_EVENT)                          \
++      BT_TRACE_APPL(TRACE_LAYER_NONE, TRACE_TYPE_EVENT, ##__VA_ARGS__);    \
++  }
++#define APPL_TRACE_DEBUG(...)                                              \
++  {                                                                        \
++    if (appl_trace_level >= BT_TRACE_LEVEL_DEBUG)                          \
++      BT_TRACE_APPL(TRACE_LAYER_NONE, TRACE_TYPE_DEBUG, ##__VA_ARGS__);    \
++  }
++#define APPL_TRACE_VERBOSE(...)                                            \
++  {                                                                        \
++    if (appl_trace_level >= BT_TRACE_LEVEL_VERBOSE)                        \
++      BT_TRACE_APPL(TRACE_LAYER_NONE, TRACE_TYPE_DEBUG, ##__VA_ARGS__);    \
++  }
++
++/* Define tracing for btif */
++#define BTIF_TRACE_ERROR(...)                                              \
++  {                                                                        \
++    if (btif_trace_level >= BT_TRACE_LEVEL_ERROR)                          \
++      BT_TRACE_APPL(TRACE_LAYER_NONE, TRACE_TYPE_ERROR, ##__VA_ARGS__);    \
++  }
++#define BTIF_TRACE_WARNING(...)                                            \
++  {                                                                        \
++    if (btif_trace_level >= BT_TRACE_LEVEL_WARNING)                        \
++      BT_TRACE_APPL(TRACE_LAYER_NONE, TRACE_TYPE_WARNING, ##__VA_ARGS__);  \
++  }
++#define BTIF_TRACE_API(...)                                                \
++  {                                                                        \
++    if (btif_trace_level >= BT_TRACE_LEVEL_API)                            \
++      BT_TRACE_APPL(TRACE_LAYER_NONE, TRACE_TYPE_API, ##__VA_ARGS__);      \
++  }
++#define BTIF_TRACE_EVENT(...)                                              \
++  {                                                                        \
++    if (btif_trace_level >= BT_TRACE_LEVEL_EVENT)                          \
++      BT_TRACE_APPL(TRACE_LAYER_NONE, TRACE_TYPE_EVENT, ##__VA_ARGS__);    \
++  }
++#define BTIF_TRACE_DEBUG(...)                                              \
++  {                                                                        \
++    if (btif_trace_level >= BT_TRACE_LEVEL_DEBUG)                          \
++      BT_TRACE_APPL(TRACE_LAYER_NONE, TRACE_TYPE_DEBUG, ##__VA_ARGS__);    \
++  }
++#define BTIF_TRACE_VERBOSE(...)                                            \
++  {                                                                        \
++    if (btif_trace_level >= BT_TRACE_LEVEL_VERBOSE)                        \
++      BT_TRACE_APPL(TRACE_LAYER_NONE, TRACE_TYPE_DEBUG, ##__VA_ARGS__);    \
+   }
+ 
+ typedef uint8_t tBTTRC_LAYER_ID;
+diff --git a/profile/avrcp/connection_handler.cc b/profile/avrcp/connection_handler.cc
+index 7a2b44bda..26005124e 100644
+--- a/profile/avrcp/connection_handler.cc
++++ b/profile/avrcp/connection_handler.cc
+@@ -32,11 +32,19 @@
+ #include "osi/include/allocator.h"
+ #include "osi/include/properties.h"
+ 
++extern bool btif_av_peer_is_connected_sink(const RawAddress& peer_address);
++extern bool btif_av_peer_is_connected_source(const RawAddress& peer_address);
++extern bool btif_av_both_enable(void);
++extern bool btif_av_src_sink_coexist_enabled(void);
++extern bool btif_av_peer_is_source(const RawAddress& peer_address);
++
+ namespace bluetooth {
+ namespace avrcp {
+ 
+ ConnectionHandler* ConnectionHandler::instance_ = nullptr;
+ 
++std::recursive_mutex device_map_lock;
++
+ ConnectionHandler* ConnectionHandler::Get() {
+   CHECK(instance_);
+ 
+@@ -264,10 +272,14 @@ void ConnectionHandler::InitiatorControlCb(uint8_t handle, uint8_t event,
+       // interfaces it needs.
+       connection_cb_.Run(newDevice);
+ 
+-      if (feature_iter->second & BTA_AV_FEAT_ADV_CTRL) {
+-        newDevice->RegisterVolumeChanged();
+-      } else if (instance_->vol_ != nullptr) {
+-        instance_->vol_->DeviceConnected(newDevice->GetAddress());
++      if (!btif_av_src_sink_coexist_enabled() ||
++          (btif_av_src_sink_coexist_enabled() &&
++           btif_av_peer_is_connected_sink(newDevice->GetAddress()))) {
++        if (feature_iter->second & BTA_AV_FEAT_ADV_CTRL) {
++          newDevice->RegisterVolumeChanged();
++        } else if (instance_->vol_ != nullptr) {
++          instance_->vol_->DeviceConnected(newDevice->GetAddress());
++        }
+       }
+ 
+     } break;
+@@ -322,6 +334,22 @@ void ConnectionHandler::AcceptorControlCb(uint8_t handle, uint8_t event,
+     case AVRC_OPEN_IND_EVT: {
+       LOG(INFO) << __PRETTY_FUNCTION__ << ": Connection Opened Event";
+ 
++      if (peer_addr == NULL) {
++        return;
++      }
++      if (btif_av_src_sink_coexist_enabled() && btif_av_peer_is_connected_source(*peer_addr)) {
++        //log::warn("peer is src, close new avrcp cback");
++        if (device_map_.find(handle) != device_map_.end()) {
++          std::lock_guard<std::recursive_mutex> lock(device_map_lock);
++          feature_map_.erase(device_map_[handle]->GetAddress());
++          device_map_[handle]->DeviceDisconnected();
++          device_map_.erase(handle);
++        }
++        avrc_->Close(handle);
++        AvrcpConnect(false, RawAddress::kAny);
++        return;
++      }
++
+       auto&& callback = base::Bind(&ConnectionHandler::SendMessage,
+                                    weak_ptr_factory_.GetWeakPtr(), handle);
+       auto&& ctrl_mtu = avrc_->GetPeerMtu(handle) - AVCT_HDR_LEN;
+@@ -350,10 +378,14 @@ void ConnectionHandler::AcceptorControlCb(uint8_t handle, uint8_t event,
+ 
+         // TODO (apanicke): Report to the VolumeInterface that a new Device is
+         // connected that doesn't support absolute volume.
+-        if (features & BTA_AV_FEAT_ADV_CTRL) {
+-          device->RegisterVolumeChanged();
+-        } else if (instance_->vol_ != nullptr) {
+-          instance_->vol_->DeviceConnected(device->GetAddress());
++        if (!btif_av_src_sink_coexist_enabled() ||
++            (btif_av_src_sink_coexist_enabled() &&
++             btif_av_peer_is_connected_sink(device->GetAddress()))) {
++          if (features & BTA_AV_FEAT_ADV_CTRL) {
++            device->RegisterVolumeChanged();
++          } else if (instance_->vol_ != nullptr) {
++            instance_->vol_->DeviceConnected(device->GetAddress());
++          }
+         }
+       };
+ 
+@@ -411,6 +443,12 @@ void ConnectionHandler::MessageCb(uint8_t handle, uint8_t label, uint8_t opcode,
+   auto pkt = AvrcpMessageConverter::Parse(p_msg);
+ 
+   if (opcode == AVRC_OP_BROWSE) {
++    if (btif_av_src_sink_coexist_enabled() && btif_av_both_enable()) {
++      if (p_msg->browse.hdr.ctype == AVCT_RSP) {
++        //log::verbose("ignore response handle {}", (unsigned int)handle);
++        return;
++      }
++    }
+     VLOG(4) << "Browse Message received on handle " << (unsigned int)handle;
+     device_map_[handle]->BrowseMessageReceived(label, BrowsePacket::Parse(pkt));
+     return;
+diff --git a/profile/avrcp/device.cc b/profile/avrcp/device.cc
+index 5a889b04e..f112610e5 100644
+--- a/profile/avrcp/device.cc
++++ b/profile/avrcp/device.cc
+@@ -25,6 +25,9 @@
+ #include "packet/avrcp/set_addressed_player.h"
+ #include "stack_config.h"
+ 
++extern bool btif_av_both_enable(void);
++extern bool btif_av_src_sink_coexist_enabled(void);
++
+ namespace bluetooth {
+ namespace avrcp {
+ 
+@@ -117,7 +120,10 @@ void Device::VendorPacketHandler(uint8_t label,
+         auto register_notification =
+             Packet::Specialize<RegisterNotificationResponse>(pkt);
+ 
+-        if (!register_notification->IsValid()) {
++        if ((!btif_av_src_sink_coexist_enabled() ||
++             (btif_av_src_sink_coexist_enabled() &&
++              register_notification->GetEvent() == Event::VOLUME_CHANGED)) &&
++            !register_notification->IsValid()) {
+           DEVICE_LOG(WARNING) << __func__ << ": Request packet is not valid";
+           auto response =
+               RejectBuilder::MakeBuilder(pkt->GetCommandPdu(),
+diff --git a/stack/a2dp/a2dp_codec_config.cc b/stack/a2dp/a2dp_codec_config.cc
+index 0bfefb068..3c02b8388 100644
+--- a/stack/a2dp/a2dp_codec_config.cc
++++ b/stack/a2dp/a2dp_codec_config.cc
+@@ -128,15 +128,15 @@ A2dpCodecConfig* A2dpCodecConfig::createCodec(
+       codec_config = new A2dpCodecConfigAacSink(codec_priority);
+       break;
+     case BTAV_A2DP_CODEC_INDEX_SOURCE_APTX:
+-      codec_config = new A2dpCodecConfigAptx(codec_priority);
++     // codec_config = new A2dpCodecConfigAptx(codec_priority);
+       break;
+     case BTAV_A2DP_CODEC_INDEX_SOURCE_APTX_HD:
+-      codec_config = new A2dpCodecConfigAptxHd(codec_priority);
++      //codec_config = new A2dpCodecConfigAptxHd(codec_priority);
+       break;
+     case BTAV_A2DP_CODEC_INDEX_SOURCE_APTX_ADAPTIVE:
+       break;
+     case BTAV_A2DP_CODEC_INDEX_SOURCE_LDAC:
+-      codec_config = new A2dpCodecConfigLdacSource(codec_priority);
++      //codec_config = new A2dpCodecConfigLdacSource(codec_priority);
+       break;
+     case BTAV_A2DP_CODEC_INDEX_SINK_LDAC:
+       codec_config = new A2dpCodecConfigLdacSink(codec_priority);
+diff --git a/stack/avct/avct_bcb_act.cc b/stack/avct/avct_bcb_act.cc
+index 02d3c4277..ca2c30b5d 100644
+--- a/stack/avct/avct_bcb_act.cc
++++ b/stack/avct/avct_bcb_act.cc
+@@ -33,6 +33,7 @@
+ #include "bt_target.h"
+ #include "bt_utils.h"
+ #include "bta/include/bta_api.h"
++#include "btif/include/btif_av.h"
+ #include "btm_api.h"
+ #include "osi/include/log.h"
+ #include "osi/include/osi.h"
+@@ -547,14 +548,24 @@ void avct_bcb_msg_ind(tAVCT_BCB* p_bcb, tAVCT_LCB_EVT* p_data) {
+ 
+   /* parse and lookup PID */
+   BE_STREAM_TO_UINT16(pid, p);
+-  p_ccb = avct_lcb_has_pid(p_lcb, pid);
+-  if (p_ccb) {
+-    /* PID found; send msg up, adjust bt hdr and call msg callback */
+-    p_data->p_buf->offset += AVCT_HDR_LEN_SINGLE;
+-    p_data->p_buf->len -= AVCT_HDR_LEN_SINGLE;
+-    (*p_ccb->cc.p_msg_cback)(avct_ccb_to_idx(p_ccb), label, cr_ipid,
+-                             p_data->p_buf);
+-    return;
++
++  bool bind = false;
++  if (btif_av_src_sink_coexist_enabled()) {
++    bind = avct_msg_ind_for_src_sink_coexist(p_lcb, p_data, label, cr_ipid, pid);
++    osi_free_and_reset((void**)&p_data->p_buf);
++    if (bind) {
++      return;
++    }
++  } else {
++    /* lookup PID */
++    p_ccb = avct_lcb_has_pid(p_lcb, pid);
++    if (p_ccb) {
++      /* PID found; send msg up, adjust bt hdr and call msg callback */
++      p_data->p_buf->offset += AVCT_HDR_LEN_SINGLE;
++      p_data->p_buf->len -= AVCT_HDR_LEN_SINGLE;
++      (*p_ccb->cc.p_msg_cback)(avct_ccb_to_idx(p_ccb), label, cr_ipid, p_data->p_buf);
++      return;
++    }
+   }
+ 
+   /* PID not found; drop message */
+diff --git a/stack/avct/avct_int.h b/stack/avct/avct_int.h
+index 3377d1e77..1b5d0b825 100644
+--- a/stack/avct/avct_int.h
++++ b/stack/avct/avct_int.h
+@@ -203,6 +203,9 @@ extern void avct_ccb_dealloc(tAVCT_CCB* p_ccb, uint8_t event, uint16_t result,
+ extern uint8_t avct_ccb_to_idx(tAVCT_CCB* p_ccb);
+ extern tAVCT_CCB* avct_ccb_by_idx(uint8_t idx);
+ 
++extern bool avct_msg_ind_for_src_sink_coexist(tAVCT_LCB* p_lcb, tAVCT_LCB_EVT* p_data,
++                                              uint8_t label, uint8_t cr_ipid, uint16_t pid);
++
+ /*****************************************************************************
+  * global data
+  ****************************************************************************/
+diff --git a/stack/avct/avct_l2c.cc b/stack/avct/avct_l2c.cc
+index 40005e128..827212840 100644
+--- a/stack/avct/avct_l2c.cc
++++ b/stack/avct/avct_l2c.cc
+@@ -26,6 +26,7 @@
+ #include "avct_int.h"
+ #include "bt_target.h"
+ #include "bt_types.h"
++#include "btif/include/btif_av.h"
+ #include "l2c_api.h"
+ #include "l2cdefs.h"
+ #include "osi/include/osi.h"
+@@ -130,6 +131,15 @@ void avct_l2c_connect_ind_cback(const RawAddress& bd_addr, uint16_t lcid,
+ 
+   /* if result ok, proceed with connection */
+   if (result == L2CAP_CONN_OK) {
++    if (btif_av_src_sink_coexist_enabled()) {
++      tAVCT_CCB* p_ccb = &avct_cb.ccb[0];
++      for (int i = 0; i < AVCT_NUM_CONN; i++, p_ccb++) {
++        if (p_ccb && p_ccb->allocated && (p_ccb->p_lcb == NULL) && (p_ccb->cc.role == AVCT_ACP)) {
++          p_ccb->p_lcb = p_lcb;
++          AVCT_TRACE_DEBUG("ACP bind {} ccb to lcb, alloc {}, lcb {}, role {}, pid 0x{:x}");
++        }
++      }
++    }
+     /* store LCID */
+     p_lcb->ch_lcid = lcid;
+ 
+diff --git a/stack/avct/avct_lcb_act.cc b/stack/avct/avct_lcb_act.cc
+index e4e042e48..7f9cd7ceb 100644
+--- a/stack/avct/avct_lcb_act.cc
++++ b/stack/avct/avct_lcb_act.cc
+@@ -29,6 +29,7 @@
+ #include "bt_target.h"
+ #include "bt_types.h"
+ #include "bt_utils.h"
++#include "btif/include/btif_av.h"
+ #include "bta/include/bta_api.h"
+ #include "btm_api.h"
+ #include "osi/include/log.h"
+@@ -230,25 +231,79 @@ void avct_lcb_open_ind(tAVCT_LCB* p_lcb, tAVCT_LCB_EVT* p_data) {
+   int i;
+   bool bind = false;
+ 
+-  for (i = 0; i < AVCT_NUM_CONN; i++, p_ccb++) {
+-    /* if ccb allocated and */
+-    if (p_ccb->allocated) {
+-      /* if bound to this lcb send connect confirm event */
+-      if (p_ccb->p_lcb == p_lcb) {
+-        bind = true;
+-        L2CA_SetTxPriority(p_lcb->ch_lcid, L2CAP_CHNL_PRIORITY_HIGH);
+-        p_ccb->cc.p_ctrl_cback(avct_ccb_to_idx(p_ccb), AVCT_CONNECT_CFM_EVT, 0,
+-                               &p_lcb->peer_addr);
++
++  if (btif_av_src_sink_coexist_enabled()) {
++    bool is_originater = false;
++
++    for (i = 0; i < AVCT_NUM_CONN; i++, p_ccb++) {
++      if (p_ccb->allocated && (p_ccb->p_lcb == p_lcb) && p_ccb->cc.role == AVCT_INT) {
++        //log::verbose("find int handle {}", i);
++        is_originater = true;
++      }
++    }
++
++    p_ccb = &avct_cb.ccb[0];
++    for (i = 0; i < AVCT_NUM_CONN; i++, p_ccb++) {
++      /* if ccb allocated and */
++      /** M: to avoid avctp collision, make sure the collision can be checked @{
++       */
++      //log::verbose("{} ccb to lcb, alloc {}, lcb {}, role {}, pid 0x{:x}", i, p_ccb->allocated,
++      //             fmt::ptr(p_ccb->p_lcb), p_ccb->cc.role, p_ccb->cc.pid);
++      if (p_ccb->allocated && (p_ccb->p_lcb == p_lcb)) {
++        /* if bound to this lcb send connect confirm event */
++        if (p_ccb->cc.role == AVCT_INT) {
++          /** @} */
++          bind = true;
++          if (!L2CA_SetTxPriority(p_lcb->ch_lcid, L2CAP_CHNL_PRIORITY_HIGH)) {
++            //log::warn("Unable to set L2CAP transmit high priority peer:{} cid:{}",
++            //          p_ccb->p_lcb->peer_addr, p_lcb->ch_lcid);
++          }
++          p_ccb->cc.p_ctrl_cback(avct_ccb_to_idx(p_ccb), AVCT_CONNECT_CFM_EVT, 0,
++                                 &p_lcb->peer_addr);
++        }
++        /* if unbound acceptor and lcb doesn't already have a ccb for this PID
++         */
++        /** M: to avoid avctp collision, make sure the collision can be checked
++           @{ */
++        else if ((p_ccb->cc.role == AVCT_ACP) && avct_lcb_has_pid(p_lcb, p_ccb->cc.pid)) {
++          /* bind ccb to lcb and send connect ind event  */
++          if (is_originater) {
++            //log::error("int exist, unbind acp handle:{}", i);
++            p_ccb->p_lcb = NULL;
++          } else {
++            bind = true;
++            p_ccb->p_lcb = p_lcb;
++            if (!L2CA_SetTxPriority(p_lcb->ch_lcid, L2CAP_CHNL_PRIORITY_HIGH)) {
++              //log::warn("Unable to set L2CAP transmit high priority peer:{} cid:{}",
++               //         p_ccb->p_lcb->peer_addr, p_lcb->ch_lcid);
++            }
++            p_ccb->cc.p_ctrl_cback(avct_ccb_to_idx(p_ccb), AVCT_CONNECT_IND_EVT, 0,
++                                   &p_lcb->peer_addr);
++          }
++        }
+       }
+-      /* if unbound acceptor and lcb doesn't already have a ccb for this PID */
+-      else if ((p_ccb->p_lcb == NULL) && (p_ccb->cc.role == AVCT_ACP) &&
+-               (avct_lcb_has_pid(p_lcb, p_ccb->cc.pid) == NULL)) {
+-        /* bind ccb to lcb and send connect ind event */
+-        bind = true;
+-        p_ccb->p_lcb = p_lcb;
+-        L2CA_SetTxPriority(p_lcb->ch_lcid, L2CAP_CHNL_PRIORITY_HIGH);
+-        p_ccb->cc.p_ctrl_cback(avct_ccb_to_idx(p_ccb), AVCT_CONNECT_IND_EVT, 0,
+-                               &p_lcb->peer_addr);
++    }
++  } else {
++    for (i = 0; i < AVCT_NUM_CONN; i++, p_ccb++) {
++      /* if ccb allocated and */
++      if (p_ccb->allocated) {
++        /* if bound to this lcb send connect confirm event */
++        if (p_ccb->p_lcb == p_lcb) {
++          bind = true;
++          L2CA_SetTxPriority(p_lcb->ch_lcid, L2CAP_CHNL_PRIORITY_HIGH);
++          p_ccb->cc.p_ctrl_cback(avct_ccb_to_idx(p_ccb), AVCT_CONNECT_CFM_EVT, 0,
++                                &p_lcb->peer_addr);
++        }
++        /* if unbound acceptor and lcb doesn't already have a ccb for this PID */
++        else if ((p_ccb->p_lcb == NULL) && (p_ccb->cc.role == AVCT_ACP) &&
++                (avct_lcb_has_pid(p_lcb, p_ccb->cc.pid) == NULL)) {
++          /* bind ccb to lcb and send connect ind event */
++          bind = true;
++          p_ccb->p_lcb = p_lcb;
++          L2CA_SetTxPriority(p_lcb->ch_lcid, L2CAP_CHNL_PRIORITY_HIGH);
++          p_ccb->cc.p_ctrl_cback(avct_ccb_to_idx(p_ccb), AVCT_CONNECT_IND_EVT, 0,
++                                &p_lcb->peer_addr);
++        }
+       }
+     }
+   }
+@@ -626,14 +681,23 @@ void avct_lcb_msg_ind(tAVCT_LCB* p_lcb, tAVCT_LCB_EVT* p_data) {
+ 
+   /* parse and lookup PID */
+   BE_STREAM_TO_UINT16(pid, p);
+-  p_ccb = avct_lcb_has_pid(p_lcb, pid);
+-  if (p_ccb) {
+-    /* PID found; send msg up, adjust bt hdr and call msg callback */
+-    p_data->p_buf->offset += AVCT_HDR_LEN_SINGLE;
+-    p_data->p_buf->len -= AVCT_HDR_LEN_SINGLE;
+-    (*p_ccb->cc.p_msg_cback)(avct_ccb_to_idx(p_ccb), label, cr_ipid,
+-                             p_data->p_buf);
+-    return;
++  bool bind = false;
++  if (btif_av_src_sink_coexist_enabled()) {
++    bind = avct_msg_ind_for_src_sink_coexist(p_lcb, p_data, label, cr_ipid, pid);
++    osi_free_and_reset((void**)&p_data->p_buf);
++    if (bind) {
++      return;
++    }
++  } else {
++    /* lookup PID */
++    p_ccb = avct_lcb_has_pid(p_lcb, pid);
++    if (p_ccb) {
++      /* PID found; send msg up, adjust bt hdr and call msg callback */
++      p_data->p_buf->offset += AVCT_HDR_LEN_SINGLE;
++      p_data->p_buf->len -= AVCT_HDR_LEN_SINGLE;
++      (*p_ccb->cc.p_msg_cback)(avct_ccb_to_idx(p_ccb), label, cr_ipid, p_data->p_buf);
++      return;
++    }
+   }
+ 
+   /* PID not found; drop message */
+@@ -651,3 +715,27 @@ void avct_lcb_msg_ind(tAVCT_LCB* p_lcb, tAVCT_LCB_EVT* p_data) {
+     L2CA_DataWrite(p_lcb->ch_lcid, p_buf);
+   }
+ }
++
++bool avct_msg_ind_for_src_sink_coexist(tAVCT_LCB* p_lcb, tAVCT_LCB_EVT* p_data, uint8_t label,
++                                       uint8_t cr_ipid, uint16_t pid) {
++  bool bind = false;
++  tAVCT_CCB* p_ccb;
++  int p_buf_len;
++
++  p_ccb = &avct_cb.ccb[0];
++  p_data->p_buf->offset += AVCT_HDR_LEN_SINGLE;
++  p_data->p_buf->len -= AVCT_HDR_LEN_SINGLE;
++  p_buf_len = BT_HDR_SIZE + p_data->p_buf->offset + p_data->p_buf->len;
++
++  for (int i = 0; i < AVCT_NUM_CONN; i++, p_ccb++) {
++    if (p_ccb->allocated && (p_ccb->p_lcb == p_lcb) && (p_ccb->cc.pid == pid)) {
++      /* PID found; send msg up, adjust bt hdr and call msg callback */
++      bind = true;
++      BT_HDR* p_tmp_buf = (BT_HDR*)osi_malloc(p_buf_len);
++      memcpy(p_tmp_buf, p_data->p_buf, p_buf_len);
++      (*p_ccb->cc.p_msg_cback)(avct_ccb_to_idx(p_ccb), label, cr_ipid, p_tmp_buf);
++    }
++  }
++
++  return bind;
++}
+diff --git a/stack/avdt/avdt_ad.cc b/stack/avdt/avdt_ad.cc
+index 6a077ae20..97510e7b9 100644
+--- a/stack/avdt/avdt_ad.cc
++++ b/stack/avdt/avdt_ad.cc
+@@ -228,7 +228,7 @@ AvdtpTransportChannel* avdt_ad_tc_tbl_by_type(uint8_t type, AvdtpCcb* p_ccb,
+     }
+   }
+ 
+-  CHECK(i != AVDT_NUM_TC_TBL);
++  // CHECK(i != AVDT_NUM_TC_TBL);
+ 
+   return p_tbl;
+ }
+diff --git a/stack/avdt/avdt_api.cc b/stack/avdt/avdt_api.cc
+index 02912ad02..ec91d1bc8 100644
+--- a/stack/avdt/avdt_api.cc
++++ b/stack/avdt/avdt_api.cc
+@@ -922,6 +922,9 @@ uint16_t AVDT_ConnectReq(const RawAddress& bd_addr, uint8_t channel_index,
+ 
+     /* ccb was already allocated for the incoming signalling. */
+     result = AVDT_BUSY;
++  } else {
++    p_ccb->proc_scb_index = channel_index;
++    AVDT_TRACE_WARNING("AVDT_ConnectReq: using custom scb index");
+   }
+ 
+   if (result == AVDT_SUCCESS) {
+diff --git a/stack/avdt/avdt_int.h b/stack/avdt/avdt_int.h
+index fcbdcac10..a68322ccb 100644
+--- a/stack/avdt/avdt_int.h
++++ b/stack/avdt/avdt_int.h
+@@ -36,7 +36,7 @@
+ #include "osi/include/fixed_queue.h"
+ 
+ #ifndef AVDT_DEBUG
+-#define AVDT_DEBUG FALSE
++#define AVDT_DEBUG TRUE
+ #endif
+ 
+ /*****************************************************************************
+@@ -596,7 +596,7 @@ class AvdtpCcb {
+   /**
+    * Get the corresponding BTA AV stream control block index for this entry.
+    */
+-  uint8_t BtaAvScbIndex() const { return bta_av_scb_index_; }
++  uint8_t BtaAvScbIndex() const { return proc_scb_index != -1 ? proc_scb_index : bta_av_scb_index_; }
+ 
+   RawAddress peer_addr;         // Bluetooth address of peer
+   AvdtpScb scb[AVDT_NUM_SEPS];  // The AVDTP stream control blocks
+@@ -628,6 +628,7 @@ class AvdtpCcb {
+   bool reconn;        // If true, reinitiate connection after transitioning from
+                       // CLOSING to IDLE state
+   uint8_t ret_count;  // Command retransmission count
++  int8_t proc_scb_index = -1;
+ 
+  private:
+   // The corresponding BTA AV stream control block index for this entry
+diff --git a/stack/avdt/avdt_scb.cc b/stack/avdt/avdt_scb.cc
+index e83c3fa39..7e618cf7c 100644
+--- a/stack/avdt/avdt_scb.cc
++++ b/stack/avdt/avdt_scb.cc
+@@ -791,9 +791,10 @@ void avdt_scb_event(AvdtpScb* p_scb, uint8_t event, tAVDT_SCB_EVT* p_data) {
+     avdtp_cb.ccb[ccb_index].scb[scb_index].curr_stream = true;
+   } else if (num_st_streams > 1 && !p_scb->curr_stream &&
+              event == AVDT_SCB_API_WRITE_REQ_EVT) {
+-    AVDT_TRACE_ERROR("%s: ignore AVDT_SCB_API_WRITE_REQ_EVT", __func__);
+-    avdt_scb_free_pkt(p_scb, p_data);
+-    return;
++    AVDT_TRACE_ERROR("%s: sending to non current stream (is this ok?)", __func__);
++    //AVDT_TRACE_ERROR("%s: ignore AVDT_SCB_API_WRITE_REQ_EVT", __func__);
++    //avdt_scb_free_pkt(p_scb, p_data);
++    //return;
+   }
+ 
+   /* set current event */
+diff --git a/stack/avdt/avdt_scb_act.cc b/stack/avdt/avdt_scb_act.cc
+index b39949223..7ada9acce 100644
+--- a/stack/avdt/avdt_scb_act.cc
++++ b/stack/avdt/avdt_scb_act.cc
+@@ -1337,13 +1337,21 @@ void avdt_scb_snd_setconfig_req(AvdtpScb* p_scb, tAVDT_SCB_EVT* p_data) {
+ 
+   AvdtpCcb* p_ccb = avdt_ccb_by_idx(p_data->msg.config_cmd.hdr.ccb_idx);
+   if (p_scb->p_ccb != p_ccb) {
+-    AVDT_TRACE_ERROR(
+-        "%s: mismatch in AVDTP SCB/CCB state: (p_scb->p_ccb=%p != p_ccb=%p): "
+-        "p_scb=%p scb_handle=%d ccb_idx=%d",
+-        __func__, p_scb->p_ccb, p_ccb, p_scb, p_scb->ScbHandle(),
+-        p_data->msg.config_cmd.hdr.ccb_idx);
+-    avdt_scb_rej_not_in_use(p_scb, p_data);
+-    return;
++    // SCB was pre-allocated into a different CCB slot at registration time
++    // (before the connection existed). Now that we have the open CCB, adopt it.
++    if (p_ccb != nullptr && p_ccb->ll_opened) {
++      AVDT_TRACE_WARNING(
++          "%s: adopting open CCB for SCB handle=%d: p_ccb %p -> %p",
++          __func__, p_scb->ScbHandle(), p_scb->p_ccb, p_ccb);
++      p_scb->p_ccb = p_ccb;
++    } else {
++      AVDT_TRACE_ERROR(
++          "%s: mismatch in AVDTP SCB/CCB state and CCB not open: "
++          "p_scb->p_ccb=%p p_ccb=%p scb_handle=%d",
++          __func__, p_scb->p_ccb, p_ccb, p_scb->ScbHandle());
++      avdt_scb_rej_not_in_use(p_scb, p_data);
++      return;
++    }
+   }
+   p_scb->in_use = true;
+   p_scb->peer_seid = p_data->msg.config_cmd.hdr.seid;
+diff --git a/stack/avrc/avrc_api.cc b/stack/avrc/avrc_api.cc
+index 432cae04f..b7c234601 100644
+--- a/stack/avrc/avrc_api.cc
++++ b/stack/avrc/avrc_api.cc
+@@ -26,6 +26,7 @@
+ 
+ #include "avrc_api.h"
+ #include "avrc_int.h"
++#include "btif/include/btif_av.h"
+ #include "bt_common.h"
+ #include "btu.h"
+ #include "osi/include/fixed_queue.h"
+@@ -72,6 +73,11 @@ static const uint8_t avrc_ctrl_event_map[] = {
+ #define AVRC_MSG_MASK_IS_VENDOR_CMD 0x01
+ #define AVRC_MSG_MASK_IS_CONTINUATION_RSP 0x02
+ 
++//HARDCODED
++bool avrcp_absolute_volume_is_enabled() {
++  return true;
++}
++
+ /******************************************************************************
+  *
+  * Function         avrc_ctrl_cback
+@@ -600,7 +606,7 @@ static uint8_t avrc_proc_far_msg(uint8_t handle, uint8_t label, uint8_t cr,
+     avrc_command.continu = avrc_cmd;
+     status = AVRC_BldCommand(&avrc_command, &p_cmd);
+     if (status == AVRC_STS_NO_ERROR) {
+-      AVRC_MsgReq(handle, (uint8_t)(label), AVRC_CMD_CTRL, p_cmd);
++      AVRC_MsgReq(handle, (uint8_t)(label), AVRC_CMD_CTRL, p_cmd, false);
+     }
+   }
+ 
+@@ -949,6 +955,26 @@ static BT_HDR* avrc_pass_msg(tAVRC_MSG_PASS* p_msg) {
+   return p_cmd;
+ }
+ 
++uint16_t AVRC_GetControlProfileVersion() {
++  char volume_disabled[PROPERTY_VALUE_MAX] = {0};
++  osi_property_get("persist.bluetooth.disableabsvol", volume_disabled, "false");
++
++  uint16_t profile_version = AVRC_REV_1_3;
++  char avrcp_version[PROPERTY_VALUE_MAX] = {0};
++  osi_property_get(AVRC_CONTROL_VERSION_PROPERTY, avrcp_version,
++                   strncmp(volume_disabled, "true", 4) == 0 ? AVRC_1_3_STRING : AVRC_1_4_STRING);
++
++  if (!strncmp(AVRC_1_6_STRING, avrcp_version, sizeof(AVRC_1_6_STRING))) {
++    profile_version = AVRC_REV_1_6;
++  } else if (!strncmp(AVRC_1_5_STRING, avrcp_version, sizeof(AVRC_1_5_STRING))) {
++    profile_version = AVRC_REV_1_5;
++  } else if (!strncmp(AVRC_1_4_STRING, avrcp_version, sizeof(AVRC_1_4_STRING))) {
++    profile_version = AVRC_REV_1_4;
++  }
++
++  return profile_version;
++}
++
+ /******************************************************************************
+  *
+  * Function         ARVC_GetProfileVersion
+@@ -1126,7 +1152,7 @@ uint16_t AVRC_CloseBrowse(uint8_t handle) { return AVCT_RemoveBrowse(handle); }
+  *
+  *****************************************************************************/
+ uint16_t AVRC_MsgReq(uint8_t handle, uint8_t label, uint8_t ctype,
+-                     BT_HDR* p_pkt) {
++                     BT_HDR* p_pkt, bool is_new_avrcp) {
+   uint8_t* p_data;
+   uint8_t cr = AVCT_CMD;
+   bool chk_frag = true;
+@@ -1142,7 +1168,9 @@ uint16_t AVRC_MsgReq(uint8_t handle, uint8_t label, uint8_t ctype,
+   AVRC_TRACE_DEBUG("%s handle = %u label = %u ctype = %u len = %d", __func__,
+                    handle, label, ctype, p_pkt->len);
+   /* Handle for AVRCP fragment */
+-  bool is_new_avrcp = osi_property_get_bool("persist.bluetooth.enablenewavrcp", true);
++  if (btif_av_src_sink_coexist_enabled()) {
++    is_new_avrcp = osi_property_get_bool("bluetooth.profile.avrcp.target.enabled", false);
++  }
+   if (ctype >= AVRC_RSP_NOT_IMPL) cr = AVCT_RSP;
+ 
+   if (p_pkt->event == AVRC_OP_VENDOR) {
+@@ -1361,3 +1389,12 @@ uint16_t AVRC_PassRsp(uint8_t handle, uint8_t label, tAVRC_MSG_PASS* p_msg) {
+   if (p_buf) return AVCT_MsgReq(handle, label, AVCT_RSP, p_buf);
+   return AVRC_NO_RESOURCES;
+ }
++
++void AVRC_UpdateCcb(RawAddress* addr, uint32_t company_id) {
++  for (uint8_t i = 0; i < AVCT_NUM_CONN; i++) {
++    //log::info("handle:{}, update cback:0x{:0x}", i, company_id);
++    if (avrc_cb.ccb[i].company_id == company_id) {
++      avrc_cb.ccb[i].ctrl_cback.Run(i, AVRC_CLOSE_IND_EVT, 0, addr);
++    }
++  }
++}
+diff --git a/stack/include/avrc_api.h b/stack/include/avrc_api.h
+index 4aceb6073..315f0c37c 100644
+--- a/stack/include/avrc_api.h
++++ b/stack/include/avrc_api.h
+@@ -114,6 +114,11 @@
+ #define AVRC_VERSION_PROPERTY "persist.bluetooth.avrcpversion"
+ #endif
+ 
++/* Configurable avrcp control version key */
++#ifndef AVRC_CONTROL_VERSION_PROPERTY
++#define AVRC_CONTROL_VERSION_PROPERTY "persist.bluetooth.avrcpcontrolversion"
++#endif
++
+ #ifndef AVRC_1_6_STRING
+ #define AVRC_1_6_STRING "avrcp16"
+ #endif
+@@ -218,6 +223,10 @@ typedef struct {
+   uint8_t msg_mask;
+ } tAVRC_PARAM;
+ 
++bool avrcp_absolute_volume_is_enabled();
++
++extern uint16_t AVRC_GetControlProfileVersion();
++
+ /*****************************************************************************
+  *  external function declarations
+  ****************************************************************************/
+@@ -460,7 +469,7 @@ extern uint16_t AVRC_CloseBrowse(uint8_t handle);
+  *
+  *****************************************************************************/
+ extern uint16_t AVRC_MsgReq(uint8_t handle, uint8_t label, uint8_t ctype,
+-                            BT_HDR* p_pkt);
++                            BT_HDR* p_pkt,  bool is_new_avrcp);
+ 
+ /******************************************************************************
+  *
+@@ -768,4 +777,6 @@ extern bool AVRC_IsValidAvcType(uint8_t pdu_id, uint8_t avc_type);
+  ******************************************************************************/
+ extern bool AVRC_IsValidPlayerAttr(uint8_t attr);
+ 
++void AVRC_UpdateCcb(RawAddress* addr, uint32_t company_id);
++
+ #endif /* AVRC_API_H */

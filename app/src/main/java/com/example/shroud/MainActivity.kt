@@ -1,5 +1,6 @@
 package com.example.shroud
 
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -25,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import com.example.shroud.ui.ConfigScreen
 import com.example.shroud.ui.ExperimentScreen
+import com.example.shroud.ui.L2capScreen
 import com.example.shroud.ui.PairingScreen
 import com.example.shroud.ui.theme.ShroudTheme
 
@@ -37,9 +39,11 @@ class MainActivity : ComponentActivity() {
                 android.Manifest.permission.BLUETOOTH_CONNECT,
                 android.Manifest.permission.BLUETOOTH_ADVERTISE,
                 android.Manifest.permission.ACCESS_FINE_LOCATION,
-                android.Manifest.permission.POST_NOTIFICATIONS
             ), 0
         )
+        if (Build.VERSION.SDK_INT >= 33) {
+            ActivityCompat.requestPermissions(this, arrayOf("android.permission.POST_NOTIFICATIONS"), 0)
+        }
         enableEdgeToEdge()
         setContent {
             ShroudTheme {
@@ -85,6 +89,7 @@ fun ShroudApp() {
                     AppDestinations.CONFIG -> ConfigScreen()
                     AppDestinations.EXPERIMENT -> ExperimentScreen()
                     AppDestinations.PAIRING -> PairingScreen()
+                    AppDestinations.L2CAP -> L2capScreen()
                 }
             }
         }
@@ -98,4 +103,5 @@ enum class AppDestinations(
     CONFIG("Config", R.drawable.settings),
     PAIRING("Pairing", R.drawable.bluetooth),
     EXPERIMENT("Experiment", R.drawable.experiment),
+    L2CAP("L2CAP", R.drawable.bluetooth),
 }

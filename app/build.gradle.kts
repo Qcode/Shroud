@@ -1,3 +1,5 @@
+import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -7,8 +9,41 @@ plugins {
 
 android {
     namespace = "com.example.shroud"
-    compileSdk {
-        version = release(36)
+    val flavorName = gradle.startParameter.taskRequests
+        .flatMap { it.args }
+        .firstOrNull { it.contains("shiba", ignoreCase = true) || it.contains("ali", ignoreCase = true) }
+        ?.let { if (it.contains("shiba", ignoreCase = true)) "shiba" else "ali" }
+
+    compileSdk = 36
+
+    val aospRoot = System.getenv("AOSP_ROOT") ?: "${System.getProperty("user.home")}/aosp"
+    val lineageRoot = System.getenv("LINEAGE_ROOT") ?: "${System.getProperty("user.home")}/lineage"
+
+    signingConfigs {
+        create("shibaRelease") {
+            storeFile = file("$aospRoot/build/target/product/security/platform.jks")
+            storePassword = "android"
+            keyAlias = "platform"
+            keyPassword = "android"
+        }
+        create("aliRelease") {
+            storeFile = file("$lineageRoot/build/target/product/security/platform.jks")
+            storePassword = "123456"
+            keyAlias = "platform"
+            keyPassword = "123456"
+        }
+    }
+
+    flavorDimensions += "device"
+    productFlavors {
+        create("shiba") {
+            dimension = "device"
+            signingConfig = signingConfigs.getByName("shibaRelease")
+        }
+        create("ali") {
+            dimension = "device"
+            signingConfig = signingConfigs.getByName("aliRelease")
+        }
     }
 
     defaultConfig {
@@ -63,4 +98,32 @@ dependencies {
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     debugImplementation(libs.androidx.compose.ui.tooling)
     debugImplementation(libs.androidx.compose.ui.test.manifest)
+}
+
+gradle.projectsEvaluated {
+    android.applicationVariants.all variant@{
+        val aospRoot = System.getenv("AOSP_ROOT") ?: "${System.getProperty("user.home")}/aosp"
+        val lineageRoot = System.getenv("LINEAGE_ROOT") ?: "${System.getProperty("user.home")}/lineage"
+        val frameworkJar = when (flavorName) {
+            "ali"   -> file("$lineageRoot/out/target/product/ali/obj/JAVA_LIBRARIES/framework_intermediates/javalib.jar")
+            "shiba" -> files(
+                "$aospRoot/out/target/common/obj/JAVA_LIBRARIES/framework-bluetooth.com.android.btservices_intermediates/classes.jar",
+                "$aospRoot/out/target/product/shiba/obj/JAVA_LIBRARIES/framework_intermediates/javalib.jar"
+            )
+            else    -> return@variant
+        }
+
+        // Patch javac classpath
+        javaCompileProvider.configure {
+            classpath = files(frameworkJar) + classpath
+        }
+
+        // Patch kotlinc classpath
+        val kotlinTaskName = "compile${name.replaceFirstChar { it.uppercase() }}Kotlin"
+        tasks.named(kotlinTaskName, KotlinCompile::class.java).configure {
+            val androidJar = libraries.filter { it.name == "android.jar" }
+            val everythingElse = libraries.filter { it.name != "android.jar" }
+            libraries.setFrom(files(frameworkJar) + everythingElse + androidJar)
+        }
+    }
 }

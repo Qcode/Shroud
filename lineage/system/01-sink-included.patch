@@ -1,0 +1,13 @@
+diff --git a/internal_include/bt_target.h b/internal_include/bt_target.h
+index 0fcc7556d..8f9e0fbd5 100644
+--- a/internal_include/bt_target.h
++++ b/internal_include/bt_target.h
+@@ -76,7 +76,7 @@
+ #endif
+ 
+ #ifndef BTA_AV_SINK_INCLUDED
+-#define BTA_AV_SINK_INCLUDED FALSE
++#define BTA_AV_SINK_INCLUDED TRUE
+ #endif
+ 
+ #ifndef BTA_DISABLE_DELAY

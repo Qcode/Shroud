@@ -1,0 +1,15 @@
+diff --git a/res/values/config.xml b/res/values/config.xml
+index f3e3d6276..f5de41ee4 100644
+--- a/res/values/config.xml
++++ b/res/values/config.xml
+@@ -13,8 +13,8 @@
+    limitations under the License.
+ -->
+ <resources>
+-    <bool name="profile_supported_a2dp">true</bool>
+-    <bool name="profile_supported_a2dp_sink">false</bool>
++    <bool name="profile_supported_a2dp">false</bool>
++    <bool name="profile_supported_a2dp_sink">true</bool>
+     <bool name="profile_supported_hs_hfp">true</bool>
+     <bool name="profile_supported_hfpclient">false</bool>
+     <bool name="profile_supported_hfp_incallservice">true</bool>

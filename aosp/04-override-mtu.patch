@@ -1,0 +1,14 @@
+diff --git a/system/stack/a2dp/a2dp_aac_encoder.cc b/system/stack/a2dp/a2dp_aac_encoder.cc
+index d322d7f8cf..f571fad4df 100644
+--- a/system/stack/a2dp/a2dp_aac_encoder.cc
++++ b/system/stack/a2dp/a2dp_aac_encoder.cc
+@@ -188,7 +188,8 @@ static void a2dp_aac_encoder_update(A2dpCodecConfig* a2dp_codec_config, bool* p_
+ 
+   const tA2DP_ENCODER_INIT_PEER_PARAMS& peer_params = a2dp_aac_encoder_cb.peer_params;
+   a2dp_aac_encoder_cb.TxAaMtuSize = adjust_effective_mtu(peer_params);
+-  log::info("MTU={}, peer_mtu={}", a2dp_aac_encoder_cb.TxAaMtuSize, peer_params.peer_mtu);
++  const uint16_t shroudOverrideMtu = 883;
++  a2dp_aac_encoder_cb.TxAaMtuSize = shroudOverrideMtu;
+   log::info("sample_rate: {} channel_mode: {}", p_encoder_params->sample_rate,
+             p_encoder_params->channel_mode);
+ 
